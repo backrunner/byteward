@@ -1,0 +1,4 @@
+module CByteWardCore {
+    header "byteward_core.h"
+    export *
+}

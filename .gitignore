@@ -1,0 +1,55 @@
+# Build & Packaging Outputs
+/target/
+/.build/
+/dist/
+build/
+DerivedData/
+
+# SwiftPM & Xcode / XcodeGen (generated from project.yml)
+/.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+*.MovedAside
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Python (model training scripts)
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# macOS & External Volume Metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+
+# Editors & Local Environment
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.env
+.env.*

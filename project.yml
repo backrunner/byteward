@@ -1,0 +1,36 @@
+name: ByteWard
+options:
+  bundleIdPrefix: com.byteward
+  deploymentTarget:
+    macOS: "14.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+targets:
+  ByteWard:
+    type: application
+    platform: macOS
+    sources:
+      - path: macos/ByteWardApp
+        excludes:
+          - Info.plist
+    info:
+      path: macos/ByteWardApp/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.byteward.macos
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(PROJECT_DIR)/crates/byteward-core/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/target/release"
+        OTHER_LDFLAGS:
+          - "-lbyteward_core"
+          - "-framework"
+          - "IOKit"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "CoreServices"
+          - "-framework"
+          - "Accelerate"
