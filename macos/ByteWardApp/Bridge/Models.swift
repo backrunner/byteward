@@ -253,11 +253,31 @@ struct DecisionVerdict: Codable, Equatable, Sendable {
     let badge_label: String
     let recommended_action: String
     let safety_tier: String
+    let hard_protected: Bool
     let reasons: [String]
     let class_probabilities: [Float]
+    var change_token: UInt64 = 0
+    var recovery: String = "none"
+
+    /// An installer receipt does not establish a source-backed build.
+    var supportsBulkSelection: Bool {
+        isRecommendedForClean && (recovery == "none"
+            || (recovery == "project_build" && recommended_action == "rebuildable_clean"))
+    }
+
+    var canCompareCopy: Bool {
+        guard allowsManualSelection else { return false }
+        return ["log", "opaque_cache", "missing_source", "project_build", "dependency", "installed_dependency",
+                "local_change", "partial_download", "unknown_data", "download_origin"].contains(recovery)
+    }
+
+    var allowsManualSelection: Bool {
+        !hard_protected && (isRecommendedForClean || (recommended_action == "review" && safety_tier == "review"))
+    }
 
     var isRecommendedForClean: Bool {
-        (recommended_action == "safe_clean" || recommended_action == "rebuildable_clean") && safety_tier != "protected"
+        !hard_protected && ((recommended_action == "safe_clean" && safety_tier == "safe")
+            || (recommended_action == "rebuildable_clean" && safety_tier == "recreate_cost"))
     }
 }
 
@@ -293,7 +313,7 @@ struct TreemapTile: Codable, Identifiable, Equatable, Sendable {
     let latest_mtime: Int64
     let category: String
     let rect: TreemapRect
-    let ai_verdict: DecisionVerdict
+    var ai_verdict: DecisionVerdict
 }
 
 struct TreemapQueryResponse: Codable, Equatable, Sendable {
@@ -304,7 +324,7 @@ struct TreemapQueryResponse: Codable, Equatable, Sendable {
     let focus_shared_clone_bytes: UInt64
     let focus_file_count: UInt64
     let focus_dir_count: UInt64
-    let reclaimable_recommended_bytes: UInt64
+    var reclaimable_recommended_bytes: UInt64
     let scan_duration_ms: UInt64
     let is_scanning: Bool
     let is_from_cache: Bool
@@ -312,9 +332,9 @@ struct TreemapQueryResponse: Codable, Equatable, Sendable {
     let volume_purgeable_bytes: UInt64
     let volume_vm_bytes: UInt64
     let permission_denied_dirs: UInt32
-    let focus_ai_verdict: DecisionVerdict
+    var focus_ai_verdict: DecisionVerdict
     let breadcrumbs: [BreadcrumbItem]
-    let tiles: [TreemapTile]
+    var tiles: [TreemapTile]
 }
 
 // MARK: - Built-in Cache Rules & Cleanup
@@ -325,8 +345,12 @@ struct MatchedCacheEntry: Codable, Identifiable, Equatable, Sendable {
     let path: String
     let size_bytes: UInt64
     let latest_mtime: Int64
-    let is_recently_active: Bool
-    let default_selected: Bool
+    var is_recently_active: Bool
+    var default_selected: Bool
+    var bulk_eligible: Bool
+    var ai_verdict: DecisionVerdict
+    var is_directory: Bool = false
+    var shared_bytes: UInt64 = 0
 }
 
 struct CacheRuleMatchGroup: Codable, Identifiable, Equatable, Sendable {
@@ -359,6 +383,7 @@ struct CleanupValidationReport: Codable, Equatable, Sendable {
     let valid_paths: [String]
     let blocked_paths: [BlockedPathInfo]
     let estimated_freed_bytes: UInt64
+    var copy_status: String? = nil
 }
 
 struct ModelBenchmarkReport: Codable, Equatable, Sendable {
@@ -438,10 +463,10 @@ enum Verdict {
     var label: String {
         switch self {
         case .clean: return "可以清理"
-        case .rebuildable: return "可以清理，需要时会重新生成"
+        case .rebuildable: return "可清理，需重新构建或下载"
         case .review: return "清理前请先确认"
         case .keep: return "建议保留"
-        case .locked: return "系统保护，不可清理"
+        case .locked: return "已保护，不可清理"
         case .mixed: return "零散小文件"
         }
     }
@@ -449,11 +474,14 @@ enum Verdict {
 
 extension DecisionVerdict {
     var verdict: Verdict {
+        if recovery != "none" && recommended_action == "rebuildable_clean" && !supportsBulkSelection {
+            return .review
+        }
         switch recommended_action {
         case "safe_clean": return .clean
         case "rebuildable_clean": return .rebuildable
         case "review": return .review
-        default: return reclaim_score == 0 && confidence == 1 ? .locked : .keep
+        default: return hard_protected ? .locked : .keep
         }
     }
 }
@@ -463,7 +491,9 @@ extension TreemapTile {
         if is_unscanned_space || is_aggregated_other { return .mixed }
         return ai_verdict.verdict
     }
-    var isCheckable: Bool { !is_aggregated_other && !is_unscanned_space && ai_verdict.safety_tier != "protected" }
+    var isCheckable: Bool {
+        !is_aggregated_other && !is_unscanned_space && !is_scanning_subtree && ai_verdict.allowsManualSelection
+    }
     var canOpen: Bool { is_dir && !is_aggregated_other && !is_unscanned_space && node_id != UInt32.max }
 }
 
@@ -516,7 +546,7 @@ extension CacheRulesScanReport {
 
     /// Moving the Trash into the Trash frees nothing, so that rule is not offered.
     func withoutTrashRule() -> CacheRulesScanReport {
-        rebuilt(groups.filter { $0.rule_id != "macos.trash" })
+        rebuilt(groups.filter { $0.rule_id != "macos.trash" && !$0.rule_id.hasPrefix("macos.trash.") })
     }
 
     func removingItems(where isGone: (String) -> Bool) -> CacheRulesScanReport {
@@ -526,12 +556,18 @@ extension CacheRulesScanReport {
         })
     }
 
-    private func rebuilt(_ newGroups: [CacheRuleMatchGroup]) -> CacheRulesScanReport {
-        CacheRulesScanReport(
+    func rebuilt(_ newGroups: [CacheRuleMatchGroup]) -> CacheRulesScanReport {
+        let next = CacheRulesScanReport(
             scan_duration_ms: scan_duration_ms,
-            total_reclaimable_bytes: newGroups.reduce(0) { $0 + $1.total_bytes },
-            safe_reclaimable_bytes: newGroups.filter { $0.safety_tier == "safe" }.reduce(0) { $0 + $1.total_bytes },
+            total_reclaimable_bytes: 0, safe_reclaimable_bytes: 0,
             total_matched_items: newGroups.reduce(0) { $0 + $1.items.count },
+            groups: newGroups
+        )
+        return CacheRulesScanReport(
+            scan_duration_ms: scan_duration_ms,
+            total_reclaimable_bytes: next.allItemsBytes,
+            safe_reclaimable_bytes: next.totalBytes(of: next.defaultSelection),
+            total_matched_items: next.total_matched_items,
             groups: newGroups
         )
     }

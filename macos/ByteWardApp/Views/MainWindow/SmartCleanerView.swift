@@ -8,6 +8,7 @@ struct SmartCleanerView: View {
     @State private var expandedRules: Set<String> = []
     @State private var fullyShownRules: Set<String> = []
     @State private var showConfirmation = false
+    @State private var pending: [String: CleanupCandidate] = [:]
 
     private static let allCategories = "全部"
     private static let previewCount = 8
@@ -21,7 +22,7 @@ struct SmartCleanerView: View {
     }
 
     private let tiers = [
-        Tier(id: "safe", title: "缓存与日志", subtitle: "应用会按需重建缓存", symbol: "checkmark.circle.fill", color: Palette.aqua),
+        Tier(id: "safe", title: "缓存", subtitle: "应用会按需重建缓存", symbol: "checkmark.circle.fill", color: Palette.aqua),
         Tier(id: "recreate_cost", title: "可重新生成", subtitle: "下次使用时需要重新下载或编译", symbol: "arrow.triangle.2.circlepath.circle.fill", color: Palette.azure),
         Tier(id: "review", title: "请先确认", subtitle: "可能仍有用，默认不勾选", symbol: "exclamationmark.circle.fill", color: Palette.ember)
     ]
@@ -93,14 +94,20 @@ struct SmartCleanerView: View {
     private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             Menu {
-                Button("仅缓存与日志") { store.selectCachePreset(includeRebuildable: false) }
-                Button("缓存、日志和可重新生成的项目") { store.selectCachePreset(includeRebuildable: true) }
+                Button("仅缓存") { store.selectCachePreset(includeRebuildable: false) }
+                Button("缓存和可重新生成的项目") { store.selectCachePreset(includeRebuildable: true) }
                 Divider()
                 Button("全部取消") { store.selectedCachePaths.removeAll() }
+                if !store.copyChecks.paths.isEmpty {
+                    Button("清除全部副本核对结果并取消相关勾选") {
+                        for path in store.copyChecks.paths { store.clearCopyCheck(path) }
+                    }
+                    .disabled(store.copyChecks.isChecking)
+                }
             } label: {
                 Label("勾选", systemImage: "checklist")
             }
-            .help("在全部结果中勾选，跳过 7 天内用过的项目")
+            .help("仅勾选符合条件的项目，跳过活跃、受保护和需确认的内容")
             .disabled(store.isScanningCaches || store.cacheReport == nil || store.trashProgress != nil)
 
             Button { store.runCacheRulesScan() } label: {
@@ -166,17 +173,22 @@ struct SmartCleanerView: View {
                     progress: store.trashProgress,
                     hiddenCount: hiddenCount,
                     onClear: { store.selectedCachePaths.removeAll() },
-                    onTrash: { showConfirmation = true }
+                    onTrash: {
+                        pending = store.prepareCleanup(report.candidates(for: store.selectedCachePaths))
+                        showConfirmation = !pending.isEmpty
+                    }
                 )
             }
         }
         .trashConfirmation(
             isPresented: $showConfirmation,
-            count: store.selectedCachePaths.count,
-            bytes: store.selectedCacheTotalBytes,
-            hiddenCount: hiddenCount
+            count: pending.count,
+            bytes: pending.totalBytes,
+            hiddenCount: hiddenCount,
+            copyCount: pending.copyCount,
+            unverifiedBuildCount: pending.unverifiedBuildCount
         ) {
-            store.movePathsToTrash(Array(store.selectedCachePaths))
+            store.movePathsToTrash(pending)
         }
     }
 
@@ -247,6 +259,7 @@ struct SmartCleanerView: View {
         GroupRow(
             group: group,
             state: checkState(group),
+            canToggle: group.bulkPaths.contains(where: store.copyChecks.available),
             isExpanded: isExpanded,
             onCheck: { toggle(group) },
             onExpand: {
@@ -264,6 +277,7 @@ struct SmartCleanerView: View {
             let showsAll = fullyShownRules.contains(group.id) || group.items.count <= Self.previewCount + 1
             ForEach(showsAll ? group.items : Array(group.items.prefix(Self.previewCount))) { item in
                 ItemRow(
+                    store: store,
                     item: item,
                     isChecked: store.selectedCachePaths.contains(item.path),
                     onCheck: { toggle(item) },
@@ -286,18 +300,12 @@ struct SmartCleanerView: View {
         return selected == 0 ? .off : (selected == group.items.count ? .on : .mixed)
     }
 
-    /// Ticks everything not used recently; clicking again clears the group.
     private func toggle(_ group: CacheRuleMatchGroup) {
-        let idle = group.items.filter { !$0.is_recently_active }
-        let target = Set((idle.isEmpty ? group.items : idle).map(\.path))
-        if target.isSubset(of: store.selectedCachePaths) {
-            store.selectedCachePaths.subtract(group.items.map(\.path))
-        } else {
-            store.selectedCachePaths.formUnion(target)
-        }
+        store.selectedCachePaths = group.togglingGroup(in: store.selectedCachePaths, excluding: store.copyChecks)
     }
 
     private func toggle(_ item: MatchedCacheEntry) {
+        guard item.isCheckable, store.copyChecks.selectable(item.candidate) else { return }
         if store.selectedCachePaths.remove(item.path) == nil {
             store.selectedCachePaths.insert(item.path)
         }
@@ -340,6 +348,7 @@ private struct TierSummary: View {
 private struct GroupRow: View {
     let group: CacheRuleMatchGroup
     let state: CheckState
+    let canToggle: Bool
     let isExpanded: Bool
     let onCheck: () -> Void
     let onExpand: () -> Void
@@ -366,6 +375,8 @@ private struct GroupRow: View {
     var body: some View {
         HStack(spacing: 8) {
             Checkbox(state: state, label: group.displayTitle, action: onCheck)
+                .disabled(!canToggle)
+                .help(canToggle ? "勾选或取消符合清理条件的项目" : "请展开后逐项确认")
 
             Button(action: onExpand) {
                 HStack(spacing: 12) {
@@ -408,6 +419,7 @@ private struct GroupRow: View {
 }
 
 private struct ItemRow: View {
+    let store: AppStore
     let item: MatchedCacheEntry
     let isChecked: Bool
     let onCheck: () -> Void
@@ -415,15 +427,31 @@ private struct ItemRow: View {
     @State private var isHovered = false
 
     var body: some View {
+        let selectable = item.isCheckable && store.copyChecks.selectable(item.candidate)
         HStack(spacing: 8) {
             Checkbox(state: isChecked ? .on : .off, label: item.name, action: onCheck)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item.name).lineLimit(1)
-                Text(item.path.abbreviatedPath)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                .disabled(!selectable)
+            VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.name).lineLimit(1)
+                    Text(item.path.abbreviatedPath)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if !item.canBulkSelect, let reason = item.ai_verdict.reasons.first {
+                        Label(reason, systemImage: item.isCheckable ? "exclamationmark.circle" : "lock")
+                            .font(.caption)
+                            .foregroundStyle(item.isCheckable ? AnyShapeStyle(Palette.ember) : AnyShapeStyle(.secondary))
+                            .lineLimit(2)
+                            .help(reason)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { if selectable { onCheck() } }
+                if item.is_directory && item.ai_verdict.canCompareCopy {
+                    CopyCheckControls(store: store, item: item.candidate)
+                }
             }
             Spacer(minLength: 12)
             Button(action: onReveal) {
@@ -440,7 +468,7 @@ private struct ItemRow: View {
             Text(ByteFormatter.relativeDays(unixTimestamp: item.latest_mtime))
                 .font(.callout)
                 .foregroundStyle(item.is_recently_active ? AnyShapeStyle(Palette.ember) : AnyShapeStyle(.secondary))
-                .help(item.is_recently_active ? "7 天内用过" : "最近修改时间")
+                .help(item.ai_verdict.reasons.first ?? "最近修改时间")
                 .frame(width: 80, alignment: .trailing)
             Text(ByteFormatter.string(from: item.size_bytes))
                 .monospacedDigit()
@@ -452,7 +480,6 @@ private struct ItemRow: View {
         .padding(.vertical, 4)
         .background(isHovered ? DS.hover : .clear, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .contentShape(Rectangle())
-        .onTapGesture(perform: onCheck)
         .onHover { isHovered = $0 }
         .contextMenu {
             Button("在访达中显示", action: onReveal)

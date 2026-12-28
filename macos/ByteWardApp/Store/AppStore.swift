@@ -175,8 +175,8 @@ final class AppStore {
     var currentFocusNodeId: UInt32 = 0
     var selectedTile: TreemapTile?
     var hoveredTileId: String?
-    /// Path → size of everything ticked in the space view, across folder levels.
-    var checkedTreemapItems: [String: UInt64] = [:]
+    /// Keep the original evidence even after drilling into another folder.
+    var checkedTreemapItems: [String: CleanupCandidate] = [:]
     var treemapColorMode: TreemapColorMode = .aiScore
     var treemapSortMode: TreemapSortMode = .size
     var lastViewportSize: CGSize = CGSize(width: 820, height: 520)
@@ -191,7 +191,9 @@ final class AppStore {
     private(set) var cacheScanStartedAt: Date?
     var isScanningCaches: Bool { cacheScanStartedAt != nil }
     var cacheReport: CacheRulesScanReport?
+    private var runningApps = RunningApplications(identifiers: [])
     var selectedCachePaths: Set<String> = []
+    private(set) var copyChecks = CopyChecks()
     var cleanerCategoryFilter: String = "全部"
     var cleanerSearchQuery: String = ""
 
@@ -505,6 +507,7 @@ final class AppStore {
                 self.isLayoutQueryInFlight = false
                 guard requestID == self.treemapRequestID else { return }
                 if let resp {
+                    let resp = resp.protecting(self.runningApps, threshold: self.aiConfidenceThreshold)
                     self.treemapResponse = resp
                     self.treemapLayoutSize = CGSize(width: max(200, vp.width), height: max(200, vp.height))
                     self.currentFocusNodeId = resp.focus_node_id
@@ -581,16 +584,27 @@ final class AppStore {
 
     /// Items the model recommends cleaning in the current folder.
     var recommendedTiles: [TreemapTile] {
-        (treemapResponse?.tiles ?? []).filter {
-            $0.isCheckable
-                && $0.ai_verdict.isRecommendedForClean
-                && Double($0.ai_verdict.reclaim_score) >= aiConfidenceThreshold
+        (treemapResponse?.tiles ?? []).filter { $0.recommended(at: aiConfidenceThreshold) && copyChecks.available($0.path) }
+    }
+
+    func runningApplicationsChanged() {
+        runningApps = .current
+        guard cacheReport != nil || treemapResponse != nil else { return }
+        selectedCachePaths = selectedCachePaths.filter { !runningApps.owns($0) }
+        checkedTreemapItems = checkedTreemapItems.filter { !runningApps.owns($0.key) }
+        cacheReport = cacheReport?.protecting(runningApps)
+        if let old = treemapResponse {
+            let updated = old.protecting(runningApps, threshold: aiConfidenceThreshold)
+            treemapResponse = updated
+            if let path = selectedTile?.path {
+                selectedTile = updated.tiles.first { $0.path == path }
+            }
         }
     }
 
     func checkRecommendedTiles() {
         for tile in recommendedTiles {
-            checkedTreemapItems[tile.path] = tile.size_bytes
+            checkedTreemapItems[tile.path] = tile.candidate(threshold: aiConfidenceThreshold)
         }
     }
 
@@ -599,18 +613,24 @@ final class AppStore {
         if checkedTreemapItems[tile.path] != nil {
             checkedTreemapItems[tile.path] = nil
         } else {
-            checkedTreemapItems[tile.path] = tile.size_bytes
+            let candidate = tile.candidate(threshold: aiConfidenceThreshold)
+            guard copyChecks.selectable(candidate) else {
+                showBanner("请先完成副本核对，核对使用的副本不能一起移动", isError: true)
+                return
+            }
+            checkedTreemapItems[tile.path] = candidate
         }
     }
 
     var checkedTreemapTotalBytes: UInt64 {
-        PathSet.roots(checkedTreemapItems.keys).reduce(0) { $0 + (checkedTreemapItems[$1] ?? 0) }
+        checkedTreemapItems.totalBytes
     }
 
     // MARK: - Built-in Cache Rules & Safe Trash Cleanup
 
     func runCacheRulesScan() {
         guard !isScanningCaches else { return }
+        runningApps = .current
         cacheScanStartedAt = Date()
         let roots = extraWorkspaceRoots
         let bridgeRef = bridge
@@ -619,93 +639,115 @@ final class AppStore {
             let report = bridgeRef.scanCacheRules(extraWorkspaceRoots: roots)
             await MainActor.run {
                 self.cacheScanStartedAt = nil
-                let report = report?.withoutTrashRule()
+                let report = report?.withoutTrashRule().protecting(self.runningApps)
                 self.cacheReport = report
                 if report == nil {
                     self.showBanner("扫描失败，请重试", isError: true)
                 }
-                var defaultsSelected = Set<String>()
-                if let groups = report?.groups {
-                    for g in groups {
-                        for item in g.items where item.default_selected {
-                            defaultsSelected.insert(item.path)
-                        }
-                    }
-                }
-                self.selectedCachePaths = defaultsSelected
+                self.selectedCachePaths = (report?.defaultSelection ?? []).filter(self.copyChecks.available)
             }
         }
     }
 
     func selectCachePreset(includeRebuildable: Bool) {
-        guard let groups = cacheReport?.groups else { return }
-        var next = Set<String>()
-        for g in groups {
-            if g.safety_tier == "safe" || (includeRebuildable && g.safety_tier == "recreate_cost") {
-                for it in g.items where !it.is_recently_active {
-                    next.insert(it.path)
-                }
-            }
-        }
-        selectedCachePaths = next
+        selectedCachePaths = (cacheReport?.preset(includeRebuildable: includeRebuildable) ?? []).filter(copyChecks.available)
     }
 
     var selectedCacheTotalBytes: UInt64 {
         cacheReport?.totalBytes(of: selectedCachePaths) ?? 0
     }
 
-    /// Validates each path through O(1) Rust guardrails, then moves it to the Finder Trash off the main thread.
-    func movePathsToTrash(_ candidatePaths: [String]) {
-        let paths = PathSet.roots(candidatePaths)
-        guard !paths.isEmpty, trashProgress == nil else { return }
+    func chooseCopy(for item: CleanupCandidate) {
+        guard trashProgress == nil, copyChecks.status(for: item) != .checking else { return }
+        let panel = NSOpenPanel()
+        panel.title = "核对独立副本"
+        panel.message = "请选择已保存的副本或干净重建的目录。将在本机逐字节读取两个目录中的普通文件，移到废纸篓前会再次核对。不会上传文件，也不核对权限或扩展属性。"
+        panel.prompt = "选择并核对"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        checkCopy(for: item, against: url)
+    }
 
-        // Pre-snapshot known sizes so validation never needs to recursively walk subtrees on disk!
-        var knownSizes: [String: UInt64] = checkedTreemapItems
-        if let groups = cacheReport?.groups {
-            for g in groups {
-                for item in g.items where knownSizes[item.path] == nil {
-                    knownSizes[item.path] = item.size_bytes
-                }
+    @discardableResult
+    func checkCopy(for item: CleanupCandidate, against url: URL) -> Task<Void, Never>? {
+        guard url.isFileURL, trashProgress == nil, copyChecks.status(for: item) != .checking else { return nil }
+        let check = copyChecks.begin(item, reference: url.path)
+        // Comparing is never an implicit selection or permission to move.
+        selectedCachePaths = selectedCachePaths.filter {
+            !CopyChecks.overlap($0, item.path) && !CopyChecks.overlap($0, check.reference)
+        }
+        checkedTreemapItems = checkedTreemapItems.filter {
+            !CopyChecks.overlap($0.key, item.path) && !CopyChecks.overlap($0.key, check.reference)
+        }
+        let bridgeRef = bridge
+        return Task.detached(priority: .utility) {
+            let result = bridgeRef.recheckCleanup(check.request)
+            await MainActor.run {
+                self.copyChecks.complete(check, report: result)
             }
         }
-        if let tiles = treemapResponse?.tiles {
-            for t in tiles where knownSizes[t.path] == nil {
-                knownSizes[t.path] = t.size_bytes
-            }
+    }
+
+    func clearCopyCheck(_ path: String) {
+        guard trashProgress == nil else { return }
+        selectedCachePaths.remove(path)
+        checkedTreemapItems[path] = nil
+        copyChecks.clear(path)
+    }
+
+    func prepareCleanup(_ items: [String: CleanupCandidate]) -> [String: CleanupCandidate] {
+        do {
+            return try copyChecks.binding(items)
+        } catch {
+            showBanner(error.localizedDescription, isError: true)
+            return [:]
+        }
+    }
+
+    /// Recheck each selected subtree off the main thread, including manual reviews.
+    func movePathsToTrash(_ items: [String: CleanupCandidate]) {
+        let candidates = prepareCleanup(items)
+        let selected = PathSet.roots(candidates.keys).compactMap { candidates[$0] }
+        guard !selected.isEmpty, trashProgress == nil else { return }
+        let active = RunningApplications.current
+        guard !selected.contains(where: { active.owns($0.path) }) else {
+            runningApplicationsChanged()
+            showBanner("对应的应用正在运行，请退出后重新扫描", isError: true)
+            return
         }
 
-        trashProgress = (0, paths.count)
+        trashProgress = (0, selected.count)
         let bridgeRef = bridge
 
         Task.detached(priority: .userInitiated) {
-            var trashed: [String] = []
-            var freedBytes: UInt64 = 0
-            var skipped = 0
-            var blockedReason: String?
-
-            for (index, path) in paths.enumerated() {
-                if let check = bridgeRef.validateCleanupPaths([path]), !check.valid_paths.isEmpty {
-                    do {
-                        try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
-                        trashed.append(path)
-                        let known = knownSizes[path] ?? 0
-                        freedBytes += max(known, check.estimated_freed_bytes)
-                    } catch {
-                        skipped += 1
+            var batch = CleanupBatchResult()
+            for (index, item) in selected.enumerated() {
+                let path = item.path
+                let check = bridgeRef.recheckCleanup(item)
+                let active = await MainActor.run {
+                    if item.reference_path != nil && check?.authorizes(item) != true {
+                        self.copyChecks.invalidate(path, reason: check?.blocked_paths.first?.reason ?? "副本核对失败，请重新选择")
+                        self.selectedCachePaths.remove(path)
+                        self.checkedTreemapItems[path] = nil
                     }
-                } else {
-                    skipped += 1
-                    blockedReason = blockedReason ?? "部分项目受保护或已不存在"
+                    return RunningApplications.current.owns(path)
                 }
-                await MainActor.run { self.trashProgress = (index + 1, paths.count) }
+                batch.apply(item, check: check, running: active) { url in
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                }
+                await MainActor.run { self.trashProgress = (index + 1, selected.count) }
             }
 
-            if !trashed.isEmpty {
-                _ = bridgeRef.pruneDeletedPaths(trashed)
+            if !batch.trashed.isEmpty {
+                _ = bridgeRef.pruneDeletedPaths(batch.trashed)
             }
-            let result = (trashed, freedBytes, skipped, blockedReason)
-            await MainActor.run {
-                self.finishTrash(trashed: result.0, freedBytes: result.1, skipped: result.2, blockedReason: result.3)
+            await MainActor.run { [batch] in
+                self.finishTrash(trashed: batch.trashed, freedBytes: batch.freedBytes,
+                                 skipped: batch.skipped, blockedReason: batch.blockedReason)
             }
         }
     }
@@ -718,9 +760,10 @@ final class AppStore {
         }
 
         var text = "已将 \(ByteFormatter.string(from: freedBytes)) 移到废纸篓，清倒后释放空间"
-        if skipped > 0 { text += "（\(skipped) 项已跳过）" }
+        if skipped > 0 { text += "（\(skipped) 项已跳过，请重新扫描）" }
         toast(ToastMessage(text: text, offersTrash: true))
 
+        for path in trashed { copyChecks.clear(path) }
         let removed = Set(trashed)
         func isGone(_ path: String) -> Bool {
             removed.contains(path) || PathSet.hasAncestor(of: path, in: removed)

@@ -6,7 +6,7 @@ struct DiskTreemapView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showInspector = true
     @State private var isDropTarget = false
-    @State private var pendingPaths: [String: UInt64] = [:]
+    @State private var pendingPaths: [String: CleanupCandidate] = [:]
     @State private var showConfirmation = false
     /// Legend entry under the pointer. The rest of the map fades back while it is set.
     @State private var spotlight: TileGroup?
@@ -27,9 +27,11 @@ struct DiskTreemapView: View {
         .trashConfirmation(
             isPresented: $showConfirmation,
             count: pendingPaths.count,
-            bytes: PathSet.roots(pendingPaths.keys).reduce(0) { $0 + (pendingPaths[$1] ?? 0) }
+            bytes: pendingPaths.totalBytes,
+            copyCount: pendingPaths.copyCount,
+            unverifiedBuildCount: pendingPaths.unverifiedBuildCount
         ) {
-            store.movePathsToTrash(Array(pendingPaths.keys))
+            store.movePathsToTrash(pendingPaths)
         }
     }
 
@@ -45,9 +47,9 @@ struct DiskTreemapView: View {
         return ""
     }
 
-    private func requestTrash(_ items: [String: UInt64]) {
-        pendingPaths = items
-        showConfirmation = true
+    private func requestTrash(_ items: [String: CleanupCandidate]) {
+        pendingPaths = store.prepareCleanup(items)
+        showConfirmation = !pendingPaths.isEmpty
     }
 
     // MARK: - Toolbar
@@ -468,7 +470,7 @@ private struct LocationRow: View {
 private struct TileMenu: View {
     let store: AppStore
     let tile: TreemapTile
-    let onTrash: ([String: UInt64]) -> Void
+    let onTrash: ([String: CleanupCandidate]) -> Void
 
     var body: some View {
         if tile.canOpen {
@@ -484,10 +486,17 @@ private struct TileMenu: View {
             }
         }
         if tile.isCheckable {
+            let candidate = tile.candidate(threshold: store.aiConfidenceThreshold)
+            let selectable = store.copyChecks.selectable(candidate)
             Divider()
+            if tile.is_dir && tile.ai_verdict.canCompareCopy {
+                Button("核对副本…") { store.chooseCopy(for: candidate) }
+                    .disabled(store.copyChecks.status(for: candidate) == .checking || store.trashProgress != nil)
+            }
             Button(store.checkedTreemapItems[tile.path] == nil ? "勾选" : "取消勾选") { store.toggleChecked(tile) }
-            Button("移到废纸篓…", role: .destructive) { onTrash([tile.path: tile.size_bytes]) }
-                .disabled(store.trashProgress != nil)
+                .disabled(!selectable)
+            Button("移到废纸篓…", role: .destructive) { onTrash([tile.path: candidate]) }
+                .disabled(!selectable || store.trashProgress != nil)
         }
     }
 }
@@ -500,7 +509,7 @@ private struct TreemapCanvas: View {
     let store: AppStore
     let response: TreemapQueryResponse
     let spotlight: TileGroup?
-    let onTrash: ([String: UInt64]) -> Void
+    let onTrash: ([String: CleanupCandidate]) -> Void
 
     var body: some View {
         GeometryReader { geo in
@@ -664,7 +673,7 @@ private struct TreemapCanvas: View {
 private struct TreemapInspector: View {
     @Bindable var store: AppStore
     let response: TreemapQueryResponse
-    let onTrash: ([String: UInt64]) -> Void
+    let onTrash: ([String: CleanupCandidate]) -> Void
 
     private var sortedTiles: [TreemapTile] {
         switch store.treemapSortMode {
@@ -836,6 +845,9 @@ private struct TreemapInspector: View {
                 }
             }
 
+            if tile.is_dir && tile.isCheckable && tile.ai_verdict.canCompareCopy {
+                CopyCheckControls(store: store, item: tile.candidate(threshold: store.aiConfidenceThreshold))
+            }
             if !tile.is_aggregated_other && !tile.is_unscanned_space {
                 HStack {
                     if tile.canOpen {
@@ -859,6 +871,7 @@ private struct TreemapInspector: View {
                     label: tile.name,
                     action: { store.toggleChecked(tile) }
                 )
+                .disabled(!store.copyChecks.selectable(tile.candidate(threshold: store.aiConfidenceThreshold)))
             } else {
                 Image(systemName: tile.is_unscanned_space ? "hourglass" : (tile.is_aggregated_other ? "ellipsis" : "lock.fill"))
                     .foregroundStyle(.primary.opacity(0.6))

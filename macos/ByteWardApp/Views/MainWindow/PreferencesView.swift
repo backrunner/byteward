@@ -167,7 +167,7 @@ struct CleanerSettings: View {
                 Button("添加文件夹…", action: addWorkspace)
             } header: {
                 Text("项目文件夹")
-                Text("在这些文件夹里查找 node_modules、target 等构建产物。7 天内用过的项目不会自动勾选。")
+                Text("有匹配源码、至少 7 天未发现改动且通过检查的构建产物会默认勾选。可按需核对副本。依赖和虚拟环境需逐项确认。")
             }
 
             Section {
@@ -181,10 +181,11 @@ struct CleanerSettings: View {
 
                 DisclosureGroup("本地模型", isExpanded: $showModelDetails) {
                     if let bench = store.modelBenchmark {
+                        DetailRow("模型", bench.model_id)
                         DetailRow("结构", bench.architecture)
-                        DetailRow("单次判断", String(format: "%.2f µs", bench.avg_latency_us))
-                        DetailRow("大小", String(format: "%.1f KB", Double(bench.parameter_footprint_bytes) / 1024))
-                        DetailRow("验证准确率", String(format: "%.1f%%", bench.validation_accuracy * 100))
+                        DetailRow("批量推理均值", String(format: "%.2f µs", bench.avg_latency_us))
+                        DetailRow("权重文件", String(format: "%.1f KiB", Double(bench.parameter_footprint_bytes) / 1024))
+                        DetailRow("合成样本分类准确率", String(format: "%.1f%%", bench.validation_accuracy * 100))
                     } else {
                         ProgressView().controlSize(.small)
                     }
@@ -194,7 +195,7 @@ struct CleanerSettings: View {
                 }
             } header: {
                 Text("空间建议")
-                Text("模型在本机运行，建议清理的阈值为 \(Int((store.aiConfidenceThreshold * 100).rounded()))%。")
+                Text("空间分析的推荐分数门槛为 \(Int((store.aiConfidenceThreshold * 100).rounded()))%。分数用于排序，无法证明文件可以安全删除。")
             }
         }
         .settingsForm()

@@ -131,7 +131,7 @@ struct DashboardView: View {
     /// Leaves out the "check first" tier: those files may still be wanted.
     private func reclaimableBytes(onExternalVolumes externals: [VolumeInfo]) -> UInt64 {
         guard let report = store.cacheReport else { return 0 }
-        let paths = report.groups.filter { $0.safety_tier != "review" }.flatMap { $0.items.map(\.path) }.filter { path in
+        let paths = report.preset(includeRebuildable: true).filter { path in
             !externals.contains { path.hasPrefix($0.mount_point + "/") }
         }
         return report.totalBytes(of: Set(paths))

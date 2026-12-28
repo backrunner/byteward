@@ -115,6 +115,19 @@ final class RustBridge: @unchecked Sendable {
         }
     }
 
+    func recheckCleanup(_ candidate: CleanupCandidate) -> CleanupValidationReport? {
+        guard let data = try? encoder.encode(candidate),
+              let json = String(data: data, encoding: .utf8) else { return nil }
+        let result: CleanupValidationReport? = json.withCString {
+            decodeBuffer(bw_engine_recheck_cleanup_json(engine, $0))
+        }
+        // A decoder or older library ignoring the optional field is never
+        // sufficient evidence for a selection bound to a comparison.
+        if candidate.reference_path != nil, let result, !result.valid_paths.isEmpty,
+           result.copy_status != "matched" { return nil }
+        return result
+    }
+
     func benchmarkDecisionModel(iterations: UInt32 = 51_200) -> ModelBenchmarkReport? {
         let buf = bw_engine_benchmark_model_json(engine, iterations)
         return decodeBuffer(buf)

@@ -31,6 +31,13 @@ final class ByteWardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             self?.showSettingsWindow()
         }
 
+        store.runningApplicationsChanged()
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(applicationsDidChange), name: name, object: nil
+            )
+        }
+
         // Keep the volume list current as disks come and go
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(
@@ -106,6 +113,8 @@ final class ByteWardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    @objc private func applicationsDidChange() { store.runningApplicationsChanged() }
 
     @objc private func volumesDidChange() { store.refreshVolumes() }
 

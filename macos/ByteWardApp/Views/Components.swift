@@ -569,9 +569,19 @@ extension View {
         count: Int,
         bytes: UInt64,
         hiddenCount: Int = 0,
+        copyCount: Int = 0,
+        unverifiedBuildCount: Int = 0,
         action: @escaping () -> Void
     ) -> some View {
-        confirmationDialog(
+        var message = hiddenCount > 0 ? "其中 \(hiddenCount) 项不在当前筛选结果中，也会移到废纸篓。" : ""
+        if unverifiedBuildCount > 0 {
+            message += "其中 \(unverifiedBuildCount) 项构建产物有匹配源码，未核对副本。手动改动可能无法通过重建恢复。"
+        }
+        if copyCount > 0 {
+            message += "将再次逐字节核对 \(copyCount) 项的本机副本。内容不同或无法核对的项目会跳过。"
+        }
+        message += "清倒废纸篓之前，可以在访达中放回原处。"
+        return confirmationDialog(
             "将 \(count) 项（\(ByteFormatter.string(from: bytes))）移到废纸篓？",
             isPresented: isPresented,
             titleVisibility: .visible
@@ -579,11 +589,7 @@ extension View {
             Button("移到废纸篓", role: .destructive, action: action)
             Button("取消", role: .cancel) {}
         } message: {
-            if hiddenCount > 0 {
-                Text("其中 \(hiddenCount) 项不在当前筛选结果中，也会移到废纸篓。清倒前可以在访达中放回原处。")
-            } else {
-                Text("清倒废纸篓之前，可以在访达中放回原处。")
-            }
+            Text(message)
         }
     }
 }
