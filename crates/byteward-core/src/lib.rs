@@ -8,7 +8,6 @@ use ffi::{BWScanProgress, BWStringBuffer, BWTelemetrySnapshot};
 use libc::c_char;
 use model::TinyDecisionModel;
 use rules::cleaner::validate_cleanup_paths;
-use rules::scan_all_cache_rules;
 use scanner::arena::ProgressiveArena;
 use scanner::treemap::build_treemap_response;
 use scanner::{launch_progressive_scan, scan_directory_parallel, LiveScanState};
@@ -237,20 +236,8 @@ pub unsafe extern "C" fn bw_engine_evaluate_folder_ai_json(
         return BWStringBuffer::empty();
     };
 
-    // Fast path: O(depth) prefix-tree lookup in current ProgressiveArena
-    let arena_arc = eng.arena.read().ok().and_then(|g| g.as_ref().cloned());
-    if let Some(arena) = arena_arc {
-        if let Some(id) = arena.find_by_path(p_str) {
-            if let Some(node) = arena.snapshot_disk_node(id) {
-                let verdict = eng.model.evaluate_node(&node);
-                return serde_json::to_string(&verdict)
-                    .map(BWStringBuffer::from_string)
-                    .unwrap_or_else(|_| BWStringBuffer::empty());
-            }
-        }
-    }
-
-    // Fallback: quick localized scan of the target folder
+    // Explicit folder evaluation asks about the current disk state. A
+    // previous treemap can predate edits anywhere below this directory.
     let temp_state = Arc::new(LiveScanState::default());
     if let Some(temp_arena) = scan_directory_parallel(&PathBuf::from(p_str), 3, &temp_state) {
         if let Some(rid) = temp_arena.root_id {
@@ -285,7 +272,7 @@ pub unsafe extern "C" fn bw_engine_scan_cache_rules_json(
     };
 
     let arena_arc = eng.arena.read().ok().and_then(|g| g.as_ref().cloned());
-    let report = scan_all_cache_rules(&extra_roots, arena_arc.as_deref());
+    let report = rules::scan_with_model(&extra_roots, arena_arc.as_deref(), &eng.model);
     serde_json::to_string(&report)
         .map(BWStringBuffer::from_string)
         .unwrap_or_else(|_| BWStringBuffer::empty())
@@ -306,6 +293,26 @@ pub unsafe extern "C" fn bw_engine_validate_cleanup_paths_json(
     let paths: Vec<String> = serde_json::from_str(json_str).unwrap_or_default();
     let arena_arc = eng.arena.read().ok().and_then(|g| g.as_ref().cloned());
     let report = validate_cleanup_paths(&paths, arena_arc.as_deref());
+    serde_json::to_string(&report)
+        .map(BWStringBuffer::from_string)
+        .unwrap_or_else(|_| BWStringBuffer::empty())
+}
+
+/// # Safety
+/// The engine must remain live during the call, and candidate_json must
+/// reference a NUL-terminated string. Release the result with bw_free_string.
+#[no_mangle]
+pub unsafe extern "C" fn bw_engine_recheck_cleanup_json(
+    engine: *const BWEngine,
+    candidate_json: *const c_char,
+) -> BWStringBuffer {
+    if engine.is_null() || candidate_json.is_null() {
+        return BWStringBuffer::empty();
+    }
+    let Ok(candidate) = serde_json::from_slice(CStr::from_ptr(candidate_json).to_bytes()) else {
+        return BWStringBuffer::empty();
+    };
+    let report = rules::cleaner::recheck_cleanup(&candidate, &(*engine).model);
     serde_json::to_string(&report)
         .map(BWStringBuffer::from_string)
         .unwrap_or_else(|_| BWStringBuffer::empty())
@@ -415,7 +422,7 @@ mod tests {
     fn test_tiny_decision_model_inference_and_guardrails() {
         let model = TinyDecisionModel::load_embedded();
         let bench = model.benchmark(25_600);
-        println!("TinyDecisionModel Accelerate AMX + NEON Bench: {:?}", bench);
+        println!("TinyDecisionModel batch benchmark: {:?}", bench);
         assert!(
             bench.avg_latency_us < 10.0,
             "Expected < 10us per dir with AMX+NEON, got {}us",
@@ -423,7 +430,8 @@ mod tests {
         );
 
         let mut target_comp = NodeComposition::default();
-        target_comp.parent_has_manifest = true;
+        target_comp.parent_project.observe("Cargo.toml", false, 1_700_000_000);
+        target_comp.parent_project.observe("lib.rs", false, 1_700_000_000);
         target_comp.bucket_bytes[EXT_BUCKET_BUILD] = 900 * 1024 * 1024;
         let target_node = scanner::arena::DiskNode {
             id: 1,
@@ -434,6 +442,7 @@ mod tests {
             is_virtual_group: false,
             is_deleted: false,
             size_bytes: 950 * 1024 * 1024,
+            shared_bytes: 0,
             own_small_files_bytes: 0,
             own_small_files_count: 0,
             file_count: 4200,
@@ -461,6 +470,7 @@ mod tests {
             is_virtual_group: false,
             is_deleted: false,
             size_bytes: 28 * 1024 * 1024,
+            shared_bytes: 0,
             own_small_files_bytes: 0,
             own_small_files_count: 0,
             file_count: 180,

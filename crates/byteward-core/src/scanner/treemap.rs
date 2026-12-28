@@ -1,5 +1,4 @@
-use crate::model::features::{extract_features_from_parts, INPUT_DIM, PATH_CTX_HARD_PROTECTED};
-use crate::model::{CompactVerdict, DecisionVerdict, TinyDecisionModel};
+use crate::model::{features, policy::DEFAULT_THRESHOLD, DecisionVerdict, TinyDecisionModel};
 use crate::scanner::arena::{dominant_category_from_parts, LiveNode, ProgressiveArena};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
@@ -69,8 +68,8 @@ enum TileKind<'a> {
     UnscannedVolumeSpace { bytes: u64 },
 }
 
-pub fn build_treemap_response<'a>(
-    arena: &'a ProgressiveArena,
+pub fn build_treemap_response(
+    arena: &ProgressiveArena,
     model: &TinyDecisionModel,
     requested_node_id: u32,
     viewport_w: f64,
@@ -207,135 +206,46 @@ pub fn build_treemap_response<'a>(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    // Batch-evaluate any uncached LiveNodes via Apple Silicon Accelerate AMX (`cblas_sgemm`)!
-    let mut eval_nodes: Vec<&LiveNode> = Vec::new();
-    let mut eval_features: Vec<[f32; INPUT_DIM]> = Vec::new();
+    // Only the focus and visible tiles need inference (at most 221 rows).
+    // Re-evaluate on every query so that policy, time and class probabilities
+    // remain consistent across progressive scans, warm snapshots and drill-down.
+    let nodes: Vec<_> = std::iter::once(focus)
+        .chain(items.iter().filter_map(|item| match item {
+            TileKind::RealNode(node, _) => Some(*node),
+            _ => None,
+        }))
+        .map(|live| (arena.decision_node(live), live.path_ctx_flags))
+        .collect();
+    let inputs: Vec<_> = nodes.iter()
+        .map(|(node, flags)| features::extract_with_context(node, *flags, now_unix))
+        .collect();
+    let mut probs = vec![[0.0; 4]; inputs.len()];
+    model.infer_probabilities_batch(&inputs, &mut probs);
+    let mut evaluated = nodes.into_iter().zip(inputs).zip(probs).map(|(((node, _), x), p)| {
+        let verdict = model.verdict(&node, &x, p, now_unix);
+        (node, verdict)
+    });
+    let (focus_snapshot, focus_verdict) = evaluated.next()?;
 
-    let collect_if_uncached = |node: &'a LiveNode,
-                               nodes_out: &mut Vec<&'a LiveNode>,
-                               feats_out: &mut Vec<[f32; INPUT_DIM]>| {
-        let pending = node.pending_work.load(Ordering::Relaxed);
-        let cached = node.cached_verdict.load(Ordering::Relaxed);
-        if pending == 0 && CompactVerdict::unpack(cached).is_some() {
-            return;
-        }
-        let path_str = arena.reconstruct_path(node.id);
-        let name_str = arena.node_name(node);
-        if (node.path_ctx_flags & PATH_CTX_HARD_PROTECTED) != 0
-            || crate::model::is_hard_protected_path(&path_str, name_str)
-        {
-            if pending == 0 {
-                node.cached_verdict
-                    .store(CompactVerdict::pack(0.0, 1.0, 3, true), Ordering::Relaxed);
-            }
-            return;
-        }
-        let comp = node.comp.snapshot();
-        let x = extract_features_from_parts(
-            name_str,
-            node.size_bytes.load(Ordering::Relaxed),
-            node.file_count.load(Ordering::Relaxed),
-            node.latest_mtime.load(Ordering::Relaxed),
-            now_unix,
-            &comp.bucket_bytes,
-            comp.stale_90d_bytes,
-            comp.stale_180d_bytes,
-            comp.max_single_file_bytes,
-            comp.parent_has_manifest,
-            comp.has_project_manifest,
-            comp.has_git_repo,
-            node.path_ctx_flags,
-        );
-        nodes_out.push(node);
-        feats_out.push(x);
-    };
-
-    collect_if_uncached(focus, &mut eval_nodes, &mut eval_features);
-    for it in &items {
-        if let TileKind::RealNode(n, _) = it {
-            collect_if_uncached(n, &mut eval_nodes, &mut eval_features);
-        }
-    }
-
-    let mut batch_probs = vec![[0.0f32; 4]; eval_features.len()];
-    if !eval_features.is_empty() {
-        model.infer_probabilities_batch(&eval_features, &mut batch_probs);
-    }
-
-    // Helper to resolve verdict (from fresh batch or 4-byte atomic memoized CompactVerdict)
-    let resolve_node_verdict = |node: &LiveNode| -> DecisionVerdict {
-        let name_str = arena.node_name(node);
-        let pending = node.pending_work.load(Ordering::Relaxed);
-        if let Some((sc, cf, pidx, is_prot)) =
-            CompactVerdict::unpack(node.cached_verdict.load(Ordering::Relaxed))
-        {
-            if is_prot {
-                return DecisionVerdict::hard_protected();
-            }
-            if pending == 0 {
-                let comp = node.comp.snapshot();
-                let x = extract_features_from_parts(
-                    name_str,
-                    node.size_bytes.load(Ordering::Relaxed),
-                    node.file_count.load(Ordering::Relaxed),
-                    node.latest_mtime.load(Ordering::Relaxed),
-                    now_unix,
-                    &comp.bucket_bytes,
-                    comp.stale_90d_bytes,
-                    comp.stale_180d_bytes,
-                    comp.max_single_file_bytes,
-                    comp.parent_has_manifest,
-                    comp.has_project_manifest,
-                    comp.has_git_repo,
-                    node.path_ctx_flags,
-                );
-                return model.verdict_from_cached(sc, cf, pidx, false, &x, name_str);
-            }
-        }
-
-        if let Some(pos) = eval_nodes.iter().position(|n| n.id == node.id) {
-            let verdict = model.verdict_from_features_and_probs(
-                &eval_features[pos],
-                batch_probs[pos],
-                name_str,
-            );
-            if pending == 0 {
-                let pred_idx = match verdict.predicted_class.as_str() {
-                    "ephemeral_cache" => 0,
-                    "reproducible_artifact" => 1,
-                    "stale_archive" => 2,
-                    _ => 3,
-                };
-                node.cached_verdict.store(
-                    CompactVerdict::pack(verdict.reclaim_score, verdict.confidence, pred_idx, false),
-                    Ordering::Relaxed,
-                );
-            }
-            return verdict;
-        }
-
-        DecisionVerdict::hard_protected()
-    };
-
-    let focus_path = arena.reconstruct_path(focus.id);
+    let focus_path = focus_snapshot.path;
     let mut tiles = Vec::with_capacity(items.len());
     let mut reclaimable_bytes = 0u64;
 
-    for (item, rect) in items.into_iter().zip(rects.into_iter()) {
+    for (item, rect) in items.into_iter().zip(rects) {
         match item {
             TileKind::RealNode(node, sz) => {
                 let share =
                     ((sz as f64 / parent_total as f64) * 100.0).clamp(0.0, 100.0) as f32;
-                let verdict = resolve_node_verdict(node);
-                if verdict.reclaim_score >= 0.65 && verdict.safety_tier != "protected" {
+                let (snapshot, verdict) = evaluated.next()?;
+                if verdict.bulk_selectable(DEFAULT_THRESHOLD) {
                     reclaimable_bytes = reclaimable_bytes.saturating_add(sz);
                 }
                 let name_s = arena.node_name(node);
-                let comp = node.comp.snapshot();
+                let comp = &snapshot.comp;
                 tiles.push(TreemapTile {
                     node_id: node.id,
                     name: name_s.to_string(),
-                    path: arena.reconstruct_path(node.id),
+                    path: snapshot.path,
                     is_dir: node.is_dir(),
                     is_aggregated_other: false,
                     is_unscanned_space: false,
@@ -407,7 +317,6 @@ pub fn build_treemap_response<'a>(
         }
     }
 
-    let focus_verdict = resolve_node_verdict(focus);
 
     Some(TreemapQueryResponse {
         focus_node_id: focus.id,

@@ -1,3 +1,4 @@
+use super::evidence::{self, Project};
 use std::collections::HashMap;
 use std::path::Path;
 use std::ptr;
@@ -5,25 +6,25 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU16, AtomicU32, 
 use std::sync::Mutex;
 
 pub const EXT_BUCKET_BUILD: usize = 0;      // .o, .rlib, .rmeta, .d, .pyc, .class, .pch, .swiftmodule, .map
-pub const EXT_BUCKET_CACHE_LOG: usize = 1;  // .log, .tmp, .cache, .bak, .old, .crash, .diag, .part
+pub const EXT_BUCKET_CACHE_LOG: usize = 1;  // .log, .tmp, .cache, .crash, .diag, .part
 pub const EXT_BUCKET_ARCHIVE: usize = 2;    // .dmg, .pkg, .zip, .tar, .gz, .xz, .7z, .iso, .ipsw
 pub const EXT_BUCKET_SOURCE: usize = 3;     // .rs, .swift, .ts, .tsx, .js, .py, .go, .c, .cpp, .h, .java, .kt
 pub const EXT_BUCKET_DOCUMENT: usize = 4;   // .md, .pdf, .docx, .xlsx, .pptx, .pages, .key, .txt, .rtf
 pub const EXT_BUCKET_MEDIA: usize = 5;      // .png, .jpg, .heic, .mov, .mp4, .mp3, .wav, .raw, .psd, .fig, .sketch
-pub const EXT_BUCKET_WEIGHTS_DB: usize = 6; // .safetensors, .gguf, .onnx, .bin, .pt, .sqlite, .db
+pub const EXT_BUCKET_WEIGHTS_DB: usize = 6; // .safetensors, .gguf, .onnx, .pt, .sqlite, .db
 pub const EXT_BUCKET_OTHER: usize = 7;
 
 // Node Composition Bitflags
 pub const COMP_FLAG_HAS_GIT: u16         = 1 << 0;
 pub const COMP_FLAG_HAS_MANIFEST: u16    = 1 << 1;
-pub const COMP_FLAG_PARENT_MANIFEST: u16 = 1 << 2;
+pub const COMP_FLAG_HARDLINKS: u16       = 1 << 2;
 pub const COMP_FLAG_IS_DIR: u16          = 1 << 3;
 pub const COMP_FLAG_IS_CLONE_SHARED: u16 = 1 << 4;
 pub const COMP_FLAG_IS_PURGEABLE: u16    = 1 << 5;
 
 /// 16-byte aligned directory/file composition vector supporting 7-instruction ARM64 NEON saturating merge.
 #[repr(C, align(16))]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct NodeComposition {
     pub bucket_bytes: [u64; 8],
     pub bucket_counts: [u32; 8],
@@ -31,23 +32,14 @@ pub struct NodeComposition {
     pub stale_180d_bytes: u64,
     pub max_single_file_bytes: u64,
     pub has_git_repo: bool,
+    pub has_hardlinks: bool,
     pub has_project_manifest: bool,
-    pub parent_has_manifest: bool,
-}
-
-impl Default for NodeComposition {
-    fn default() -> Self {
-        Self {
-            bucket_bytes: [0; 8],
-            bucket_counts: [0; 8],
-            stale_90d_bytes: 0,
-            stale_180d_bytes: 0,
-            max_single_file_bytes: 0,
-            has_git_repo: false,
-            has_project_manifest: false,
-            parent_has_manifest: false,
-        }
-    }
+    pub evidence: u32,
+    /// Order-independent sum of entry identity and nanosecond change times.
+    /// Separate from age features, which describe modification times.
+    pub change_token: u64,
+    pub parent_project: Project,
+    pub installation: evidence::Installation,
 }
 
 impl NodeComposition {
@@ -82,14 +74,17 @@ impl NodeComposition {
         }
 
         self.max_single_file_bytes = self.max_single_file_bytes.max(child.max_single_file_bytes);
-        if child.has_git_repo {
-            self.has_git_repo = true;
-        }
+        self.has_git_repo |= child.has_git_repo;
+        self.has_hardlinks |= child.has_hardlinks;
+        self.evidence |= child.evidence;
+        self.change_token = self.change_token.wrapping_add(child.change_token);
+        self.installation.payload_ns = self.installation.payload_ns.max(child.installation.payload_ns);
+        self.installation.record_ns = self.installation.record_ns.max(child.installation.record_ns);
     }
 }
 
 /// Standalone node struct retained for standalone AI evaluation & unit test compatibility.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DiskNode {
     pub id: u32,
     pub parent_id: Option<u32>,
@@ -99,6 +94,8 @@ pub struct DiskNode {
     pub is_virtual_group: bool,
     pub is_deleted: bool,
     pub size_bytes: u64,
+    /// Allocation attributed to other links or clones in this scan scope.
+    pub shared_bytes: u64,
     pub own_small_files_bytes: u64,
     pub own_small_files_count: u32,
     pub file_count: u64,
@@ -107,6 +104,26 @@ pub struct DiskNode {
     pub depth: u16,
     pub children: Vec<u32>,
     pub comp: NodeComposition,
+}
+
+impl DiskNode {
+    /// Bind an idle build to its manifests, locks and inspected source trees.
+    /// Recent or incomplete scans can stop the source walk early, so their
+    /// partial source tokens must not depend on enumeration order.
+    pub fn selection_token(&self, now: i64) -> u64 {
+        if self.is_dir && evidence::family(&self.name) != 0 {
+            let project = self.comp.parent_project;
+            let mut token = self.comp.change_token ^ project.token.rotate_left(23);
+            if !project.unverified
+                && self.latest_mtime.max(project.modified) <= now - crate::model::policy::PROJECT_WINDOW
+            {
+                token ^= project.source_token.rotate_left(41);
+            }
+            token
+        } else {
+            self.comp.change_token
+        }
+    }
 }
 
 #[derive(Default)]
@@ -136,6 +153,14 @@ pub struct AtomicNodeComposition {
     pub stale_180d_bytes: AtomicU64,
     pub max_single_file_bytes: AtomicU64,
     pub comp_flags: AtomicU16,
+    pub evidence: AtomicU32,
+    pub change_token: AtomicU64,
+    pub project_markers: AtomicU32,
+    pub project_token: AtomicU64,
+    pub receipt_ns: AtomicU64,
+    pub record_ns: AtomicU64,
+    pub payload_ns: AtomicU64,
+    pub project_mtime_ns: AtomicU64,
 }
 
 impl Default for AtomicNodeComposition {
@@ -147,6 +172,14 @@ impl Default for AtomicNodeComposition {
             stale_180d_bytes: AtomicU64::new(0),
             max_single_file_bytes: AtomicU64::new(0),
             comp_flags: AtomicU16::new(0),
+            evidence: AtomicU32::new(0),
+            change_token: AtomicU64::new(0),
+            project_markers: AtomicU32::new(0),
+            project_token: AtomicU64::new(0),
+            receipt_ns: AtomicU64::new(0),
+            record_ns: AtomicU64::new(0),
+            payload_ns: AtomicU64::new(0),
+            project_mtime_ns: AtomicU64::new(0),
         }
     }
 }
@@ -168,9 +201,42 @@ impl AtomicNodeComposition {
             stale_180d_bytes: self.stale_180d_bytes.load(Ordering::Relaxed),
             max_single_file_bytes: self.max_single_file_bytes.load(Ordering::Relaxed),
             has_git_repo: (fl & COMP_FLAG_HAS_GIT) != 0,
+            has_hardlinks: (fl & COMP_FLAG_HARDLINKS) != 0,
             has_project_manifest: (fl & COMP_FLAG_HAS_MANIFEST) != 0,
-            parent_has_manifest: (fl & COMP_FLAG_PARENT_MANIFEST) != 0,
+            evidence: self.evidence.load(Ordering::Relaxed),
+            change_token: self.change_token.load(Ordering::Relaxed),
+            parent_project: Project::default(),
+            installation: evidence::Installation {
+                local_markers: self.project_markers.load(Ordering::Relaxed),
+                receipt_ns: self.receipt_ns.load(Ordering::Relaxed),
+                record_ns: self.record_ns.load(Ordering::Relaxed),
+                payload_ns: self.payload_ns.load(Ordering::Relaxed),
+            },
         }
+    }
+
+    /// Only used while restoring a private, not-yet-published snapshot.
+    pub(super) fn replace_directory(&self, comp: &NodeComposition, local: &super::bw_dir_batch_summary_t) {
+        for i in 0..8 {
+            self.bucket_bytes[i].store(comp.bucket_bytes[i], Ordering::Relaxed);
+            self.bucket_counts[i].store(comp.bucket_counts[i], Ordering::Relaxed);
+        }
+        self.stale_90d_bytes.store(comp.stale_90d_bytes, Ordering::Relaxed);
+        self.stale_180d_bytes.store(comp.stale_180d_bytes, Ordering::Relaxed);
+        self.max_single_file_bytes.store(comp.max_single_file_bytes, Ordering::Relaxed);
+        self.evidence.store(comp.evidence, Ordering::Relaxed);
+        self.change_token.store(comp.change_token, Ordering::Relaxed);
+        self.project_markers.store(local.project_markers, Ordering::Relaxed);
+        self.project_token.store(local.project_token, Ordering::Relaxed);
+        self.receipt_ns.store(local.receipt_ns, Ordering::Relaxed);
+        self.record_ns.store(comp.installation.record_ns, Ordering::Relaxed);
+        self.payload_ns.store(comp.installation.payload_ns, Ordering::Relaxed);
+        self.project_mtime_ns.store(local.project_mtime_ns, Ordering::Relaxed);
+        let mut flags = COMP_FLAG_IS_DIR;
+        if comp.has_git_repo { flags |= COMP_FLAG_HAS_GIT; }
+        if comp.has_hardlinks { flags |= COMP_FLAG_HARDLINKS; }
+        if comp.has_project_manifest { flags |= COMP_FLAG_HAS_MANIFEST; }
+        self.comp_flags.store(flags, Ordering::Relaxed);
     }
 
     #[inline]
@@ -193,6 +259,17 @@ impl AtomicNodeComposition {
         }
         if delta.max_single_file_bytes > 0 {
             self.max_single_file_bytes.fetch_max(delta.max_single_file_bytes, Ordering::Relaxed);
+        }
+        self.change_token.fetch_add(delta.change_token, Ordering::Relaxed);
+        if delta.installation.record_ns != 0 {
+            self.record_ns.fetch_max(delta.installation.record_ns, Ordering::Relaxed);
+        }
+        self.payload_ns.fetch_max(delta.installation.payload_ns, Ordering::Relaxed);
+        if delta.evidence != 0 {
+            self.evidence.fetch_or(delta.evidence, Ordering::Relaxed);
+        }
+        if delta.has_hardlinks {
+            self.comp_flags.fetch_or(COMP_FLAG_HARDLINKS, Ordering::Relaxed);
         }
         if delta.has_git_repo {
             self.comp_flags.fetch_or(COMP_FLAG_HAS_GIT, Ordering::Relaxed);
@@ -224,7 +301,6 @@ pub struct LiveNode {
     pub dir_count: AtomicU64,
     pub latest_mtime: AtomicI64,
     pub pending_work: AtomicU32,   // > 0 while this directory or descendants are actively scanning
-    pub cached_verdict: AtomicU32, // 4-byte packed CompactVerdict memoization
     pub comp: AtomicNodeComposition,
 }
 
@@ -251,7 +327,6 @@ impl Default for LiveNode {
             dir_count: AtomicU64::new(0),
             latest_mtime: AtomicI64::new(0),
             pending_work: AtomicU32::new(0),
-            cached_verdict: AtomicU32::new(0),
             comp: AtomicNodeComposition::default(),
         }
     }
@@ -266,6 +341,7 @@ impl LiveNode {
 
 pub struct ProgressiveArena {
     pub root_path: String,
+    root_parent: Project,
     pub volume_uuid: String,
     pub is_volume_root_scan: bool,
     pub volume_total_bytes: u64,
@@ -320,6 +396,7 @@ impl ProgressiveArena {
         str_slabs[0].store(Box::into_raw(first_strs) as *mut u8, Ordering::Release);
 
         Self {
+            root_parent: Project::for_root(Path::new(&root_path)),
             root_path,
             volume_uuid,
             is_volume_root_scan,
@@ -349,11 +426,13 @@ impl ProgressiveArena {
         self.node_len.load(Ordering::Acquire)
     }
 
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
     /// Interns a short filename in the segmented StringSlab with 99.998% lock-free bump allocation.
     pub fn intern_name(&self, name: &str) -> (u32, u16) {
         let bytes = name.as_bytes();
-        let copy_len = bytes.len().min(u16::MAX as usize).min(STR_SLAB_LEN / 2);
-        if copy_len == 0 {
+        let copy_len = bytes.len();
+        if copy_len == 0 || copy_len > u16::MAX as usize || copy_len > STR_SLAB_LEN / 2 {
             return (0, 0);
         }
 
@@ -440,10 +519,13 @@ impl ProgressiveArena {
         name: &str,
         depth: u16,
         is_dir: bool,
-        parent_has_manifest: bool,
+        modified: i64,
         path_ctx_flags: u16,
-        pending_work: u32,
     ) -> Option<u32> {
+        let (nref, nlen) = self.intern_name(name);
+        if nlen == 0 {
+            return None;
+        }
         let idx = self.node_len.fetch_add(1, Ordering::AcqRel);
         let slab_idx = idx >> NODE_SLAB_BITS;
         if slab_idx >= MAX_NODE_SLABS {
@@ -451,14 +533,9 @@ impl ProgressiveArena {
         }
         let slot_idx = idx & NODE_SLAB_MASK;
         let slab_ptr = self.ensure_node_slab(slab_idx);
-        let (nref, nlen) = self.intern_name(name);
         let id = idx as u32;
 
-        let mut cflags = if is_dir { COMP_FLAG_IS_DIR } else { 0 };
-        if parent_has_manifest {
-            cflags |= COMP_FLAG_PARENT_MANIFEST;
-        }
-
+        let cflags = if is_dir { COMP_FLAG_IS_DIR } else { 0 };
         unsafe {
             let node = &mut *slab_ptr.add(slot_idx);
             node.id = id;
@@ -466,8 +543,10 @@ impl ProgressiveArena {
             node.name_ref = nref;
             node.name_len = nlen;
             node.depth = depth;
+            node.latest_mtime.store(modified, Ordering::Relaxed);
             node.path_ctx_flags = path_ctx_flags;
-            node.pending_work.store(pending_work, Ordering::Release);
+            // Publish a pending node until its files or subtree are populated.
+            node.pending_work.store(1, Ordering::Release);
             node.comp.comp_flags.store(cflags, Ordering::Release);
         }
 
@@ -644,10 +723,63 @@ impl ProgressiveArena {
         Some(cur_id)
     }
 
+    pub fn composition(&self, live: &LiveNode) -> NodeComposition {
+        // Read the completion barrier before reading aggregates from all workers.
+        let pending = live.pending_work.load(Ordering::Acquire);
+        let mut comp = live.comp.snapshot();
+        if pending != 0 {
+            comp.evidence |= evidence::INCOMPLETE;
+        }
+        comp.parent_project = if live.parent_id == u32::MAX {
+            self.root_parent
+        } else if let Some(parent) = self.get(live.parent_id) {
+            let markers = parent.comp.project_markers.load(Ordering::Relaxed);
+            let mut project = Project {
+                markers,
+                token: parent.comp.project_token.load(Ordering::Relaxed),
+                source_token: 0,
+                input_ns: parent.comp.project_mtime_ns.load(Ordering::Relaxed),
+                modified: (parent.comp.project_mtime_ns.load(Ordering::Relaxed) / 1_000_000_000) as i64,
+                unverified: markers & evidence::UNVERIFIED_PROJECT != 0,
+            };
+            if live.is_dir() && project.matches(self.node_name(live)) {
+                // The parent may still be publishing its other children.
+                project.unverified |= parent.pending_work.load(Ordering::Acquire) != 0;
+                let mut source_entries = 0u64;
+                for sibling in self.children_of(live.parent_id) {
+                    if sibling.is_dir() && matches!(self.node_name(sibling), "src" | "Sources") {
+                        project.unverified |= sibling.pending_work.load(Ordering::Acquire) != 0
+                            || sibling.comp.evidence.load(Ordering::Relaxed) & evidence::INCOMPLETE != 0;
+                        project.add_source_tree(
+                            sibling.comp.evidence.load(Ordering::Relaxed),
+                            sibling.comp.change_token.load(Ordering::Relaxed),
+                        );
+                        source_entries = source_entries
+                            .saturating_add(sibling.file_count.load(Ordering::Relaxed))
+                            .saturating_add(sibling.dir_count.load(Ordering::Relaxed));
+                        project.unverified |= source_entries > evidence::MAX_ACTIVITY_ENTRIES;
+                        project.modified = project.modified.max(sibling.latest_mtime.load(Ordering::Relaxed));
+                    }
+                }
+            }
+            project
+        } else {
+            Project::default()
+        };
+        comp
+    }
+
     /// Materializes a standalone `DiskNode` snapshot for a specific `node_id` (for AI evaluation or tests).
     pub fn snapshot_disk_node(&self, id: u32) -> Option<DiskNode> {
         let live = self.get(id)?;
-        Some(DiskNode {
+        let mut snapshot = self.decision_node(live);
+        snapshot.children = self.children_of(id).into_iter().map(|c| c.id).collect();
+        Some(snapshot)
+    }
+
+    pub fn decision_node(&self, live: &LiveNode) -> DiskNode {
+        let comp = self.composition(live);
+        DiskNode {
             id: live.id,
             parent_id: if live.parent_id == u32::MAX {
                 None
@@ -655,20 +787,21 @@ impl ProgressiveArena {
                 Some(live.parent_id)
             },
             name: self.node_name(live).to_string(),
-            path: self.reconstruct_path(id),
+            path: self.reconstruct_path(live.id),
             is_dir: live.is_dir(),
             is_virtual_group: false,
             is_deleted: false,
             size_bytes: live.size_bytes.load(Ordering::Relaxed),
+            shared_bytes: live.shared_bytes.load(Ordering::Relaxed),
             own_small_files_bytes: live.own_small_files_bytes.load(Ordering::Relaxed),
             own_small_files_count: live.own_small_files_count.load(Ordering::Relaxed),
             file_count: live.file_count.load(Ordering::Relaxed),
             dir_count: live.dir_count.load(Ordering::Relaxed),
             latest_mtime: live.latest_mtime.load(Ordering::Relaxed),
             depth: live.depth,
-            children: self.children_of(id).into_iter().map(|c| c.id).collect(),
-            comp: live.comp.snapshot(),
-        })
+            children: Vec::new(),
+            comp,
+        }
     }
 
     /// Atomically prunes trashed/deleted paths in `O(depth)` and subtracts bytes/files up ancestors!
@@ -695,7 +828,8 @@ impl ProgressiveArena {
                 };
                 atomic_saturating_sub(&pnode.size_bytes, removed_bytes);
                 atomic_saturating_sub(&pnode.file_count, removed_files);
-                pnode.cached_verdict.store(0, Ordering::Relaxed);
+                // The remaining extension mix is unknown until the next scan.
+                pnode.comp.evidence.fetch_or(evidence::INCOMPLETE, Ordering::Release);
                 cur_parent = pnode.parent_id;
             }
         }
@@ -741,83 +875,12 @@ impl Drop for ProgressiveArena {
     }
 }
 
-/// Zero-allocation byte-level extension bucket classifier (no `to_ascii_lowercase()` heap String!).
 pub fn classify_extension_bucket(file_name: &str) -> usize {
-    let bytes = file_name.as_bytes();
-    if bytes.is_empty() {
-        return EXT_BUCKET_OTHER;
-    }
-    if bytes.eq_ignore_ascii_case(b".ds_store")
-        || (bytes.len() >= 7 && bytes[bytes.len() - 7..].eq_ignore_ascii_case(b".log.gz"))
-    {
-        return EXT_BUCKET_CACHE_LOG;
-    }
-
-    let Some(dot_pos) = bytes.iter().rposition(|&b| b == b'.') else {
-        return EXT_BUCKET_OTHER;
-    };
-    if dot_pos == 0 || dot_pos + 1 >= bytes.len() {
-        return EXT_BUCKET_OTHER;
-    }
-    let ext_raw = &bytes[dot_pos + 1..];
-    if ext_raw.len() > 16 {
-        return EXT_BUCKET_OTHER;
-    }
-
-    let mut low = [0u8; 16];
-    for (i, &c) in ext_raw.iter().enumerate() {
-        low[i] = if c.is_ascii_uppercase() { c | 0x20 } else { c };
-    }
-    let ext = unsafe { std::str::from_utf8_unchecked(&low[..ext_raw.len()]) };
-
-    match ext {
-        "o" | "a" | "dylib" | "so" | "rlib" | "rmeta" | "d" | "pyc" | "pyo" | "class" | "dex"
-        | "pch" | "dia" | "swiftmodule" | "swiftdoc" | "swiftsourceinfo" | "ilk" | "pdb"
-        | "obj" | "wasm" | "map" => EXT_BUCKET_BUILD,
-
-        "log" | "tmp" | "temp" | "cache" | "bak" | "old" | "swp" | "crash" | "diag" | "ips"
-        | "part" | "crdownload" | "download" | "ds_store" => EXT_BUCKET_CACHE_LOG,
-
-        "dmg" | "pkg" | "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar"
-        | "iso" | "ipsw" | "xip" => EXT_BUCKET_ARCHIVE,
-
-        "rs" | "swift" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "py" | "go" | "c" | "cc" | "cpp"
-        | "h" | "hpp" | "m" | "mm" | "java" | "kt" | "rb" | "php" | "cs" | "zig" | "lua"
-        | "sh" | "zsh" | "toml" | "yaml" | "yml" | "json" | "html" | "css" | "scss" | "svelte"
-        | "vue" => EXT_BUCKET_SOURCE,
-
-        "md" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "pages" | "numbers"
-        | "key" | "txt" | "rtf" | "epub" | "csv" | "tex" => EXT_BUCKET_DOCUMENT,
-
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" | "avif" | "svg" | "ico"
-        | "tiff" | "bmp" | "raw" | "dng" | "cr2" | "mp4" | "mov" | "mkv" | "webm" | "avi"
-        | "mp3" | "m4a" | "aac" | "flac" | "wav" | "ogg" | "psd" | "ai" | "sketch" | "fig"
-        | "blend" => EXT_BUCKET_MEDIA,
-
-        "safetensors" | "gguf" | "onnx" | "pt" | "pth" | "ckpt" | "tflite" | "mlmodel"
-        | "sqlite" | "sqlite3" | "db" | "realm" | "parquet" => EXT_BUCKET_WEIGHTS_DB,
-
-        _ => EXT_BUCKET_OTHER,
-    }
+    evidence::classify(file_name).0
 }
 
 pub fn is_project_manifest(file_name: &str) -> bool {
-    matches!(
-        file_name,
-        "Cargo.toml"
-            | "package.json"
-            | "pyproject.toml"
-            | "requirements.txt"
-            | "Podfile"
-            | "Package.swift"
-            | "go.mod"
-            | "build.gradle"
-            | "build.gradle.kts"
-            | "pom.xml"
-            | "CMakeLists.txt"
-            | "Makefile"
-    ) || file_name.ends_with(".xcodeproj")
-        || file_name.ends_with(".xcworkspace")
+    (evidence::project_marker(file_name, false) | evidence::project_marker(file_name, true)) & 0xff != 0
 }
 
 pub fn dominant_category_from_parts(name: &str, path_ctx_flags: u16, bucket_bytes: &[u64; 8]) -> &'static str {
@@ -866,7 +929,6 @@ pub fn dominant_category_from_parts(name: &str, path_ctx_flags: u16, bucket_byte
 }
 
 pub fn dominant_category_name(node: &DiskNode) -> &'static str {
-    let flags = crate::model::features::compute_root_path_ctx_flags(&node.path, &node.name);
-    let _ = Path::new(&node.name);
+    let flags = crate::model::features::compute_root_path_ctx_flags(&node.path);
     dominant_category_from_parts(&node.name, flags, &node.comp.bucket_bytes)
 }

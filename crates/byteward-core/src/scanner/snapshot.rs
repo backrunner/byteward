@@ -1,7 +1,7 @@
 use crate::model::features::fnv1a_32;
-use crate::scanner::arena::{
-    COMP_FLAG_IS_DIR, ProgressiveArena,
-};
+use crate::scanner::arena::{COMP_FLAG_IS_DIR, ProgressiveArena};
+use crate::scanner::evidence;
+use std::os::unix::fs::MetadataExt;
 use crate::scanner::{bw_dir_batch_summary_t, bw_fsevents_current_id, bw_fsevents_replay_since, bw_scan_dir_fast_batch, BWVolumeProfile};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
@@ -11,7 +11,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const SNAPSHOT_MAGIC: [u8; 8] = *b"BWCACHE2";
+// Earlier summaries cannot distinguish nested dependencies from build subfolders.
+const SNAPSHOT_MAGIC: [u8; 8] = *b"BWCACH10";
 const SNAPSHOT_MAX_AGE_SECS: i64 = 7 * 86_400; // 7 days
 const MIN_NODES_TO_CACHE: usize = 256;
 const MAX_INCREMENTAL_DIRTY_DIRS: usize = 512;
@@ -52,8 +53,14 @@ struct PersistedNode {
     file_count: u64,
     dir_count: u64,
     latest_mtime: i64,
-    cached_verdict: u32,
-    pad0: u32,
+    evidence: u32,
+    project_markers: u32,
+    project_token: u64,
+    receipt_ns: u64,
+    record_ns: u64,
+    payload_ns: u64,
+    project_mtime_ns: u64,
+    change_token: u64,
     bucket_bytes: [u64; 8],
     bucket_counts: [u32; 8],
     stale_90d_bytes: u64,
@@ -80,6 +87,12 @@ pub fn save_arena_snapshot(arena: &ProgressiveArena) {
     let Some(dst_path) = snapshot_file_path(&arena.volume_uuid, &arena.root_path) else {
         return;
     };
+    write_snapshot(arena, &dst_path);
+}
+
+fn write_snapshot(arena: &ProgressiveArena, dst_path: &Path) {
+    let count = arena.len();
+    let fsevents_id = arena.fsevents_id.load(Ordering::Acquire);
     if let Some(parent) = dst_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -91,7 +104,7 @@ pub fn save_arena_snapshot(arena: &ProgressiveArena) {
         let Some(live) = arena.get_raw(idx as u32) else {
             return;
         };
-        if live.is_deleted.load(Ordering::Relaxed) {
+        if live.is_deleted.load(Ordering::Relaxed) || live.pending_work.load(Ordering::Acquire) != 0 {
             // Skip caching partially pruned arenas; next clean scan will refresh
             return;
         }
@@ -123,8 +136,14 @@ pub fn save_arena_snapshot(arena: &ProgressiveArena) {
             file_count: live.file_count.load(Ordering::Relaxed),
             dir_count: live.dir_count.load(Ordering::Relaxed),
             latest_mtime: live.latest_mtime.load(Ordering::Relaxed),
-            cached_verdict: live.cached_verdict.load(Ordering::Relaxed),
-            pad0: 0,
+            evidence: live.comp.evidence.load(Ordering::Relaxed),
+            project_markers: live.comp.project_markers.load(Ordering::Relaxed),
+            project_token: live.comp.project_token.load(Ordering::Relaxed),
+            receipt_ns: live.comp.receipt_ns.load(Ordering::Relaxed),
+            record_ns: live.comp.record_ns.load(Ordering::Relaxed),
+            payload_ns: live.comp.payload_ns.load(Ordering::Relaxed),
+            project_mtime_ns: live.comp.project_mtime_ns.load(Ordering::Relaxed),
+            change_token: live.comp.change_token.load(Ordering::Relaxed),
             bucket_bytes,
             bucket_counts,
             stale_90d_bytes: live.comp.stale_90d_bytes.load(Ordering::Relaxed),
@@ -179,8 +198,69 @@ pub fn save_arena_snapshot(arena: &ProgressiveArena) {
 
     let tmp_path = dst_path.with_extension("bwcache.tmp");
     if fs::write(&tmp_path, &file_bytes).is_ok() {
-        let _ = fs::rename(&tmp_path, &dst_path);
+        let _ = fs::rename(&tmp_path, dst_path);
     }
+}
+
+/// An unavailable or incomplete journal cannot certify a cached subtree.
+pub(crate) fn pending_changes(root_str: &str, since_id: u64) -> Option<(u64, HashSet<String>)> {
+    // 1. Query macOS FSEvents persistent kernel journal BEFORE materializing nodes!
+    struct ReplayCollector {
+        dirty_dirs: HashSet<String>,
+        aborted: bool,
+    }
+
+    extern "C" fn on_fsevent_dirty(
+        raw_ctx: *mut libc::c_void,
+        raw_path: *const libc::c_char,
+        must_rescan_subdirs: i32,
+        wrapped_or_root_changed: i32,
+    ) {
+        unsafe {
+            let col = &mut *(raw_ctx as *mut ReplayCollector);
+            if col.aborted {
+                return;
+            }
+            if wrapped_or_root_changed != 0 || must_rescan_subdirs != 0 {
+                // Coalesced subtree event or journal wrap -> fall back to clean progressive scan
+                col.aborted = true;
+                return;
+            }
+            if !raw_path.is_null() {
+                if let Ok(s) = CStr::from_ptr(raw_path).to_str() {
+                    let trimmed = s.trim_end_matches('/');
+                    let norm = if trimmed.is_empty() { "/" } else { trimmed };
+                    col.dirty_dirs.insert(norm.to_string());
+                    if col.dirty_dirs.len() > MAX_INCREMENTAL_DIRTY_DIRS {
+                        col.aborted = true;
+                    }
+                } else { col.aborted = true; }
+            } else { col.aborted = true; }
+        }
+    }
+
+    let c_root = CString::new(root_str).ok()?;
+    let mut collector = ReplayCollector {
+        dirty_dirs: HashSet::with_capacity(64),
+        aborted: false,
+    };
+    let current_event_id = unsafe { bw_fsevents_current_id() };
+    if since_id == 0 || current_event_id < since_id { return None; }
+    if current_event_id > since_id {
+        let rc = unsafe {
+            bw_fsevents_replay_since(
+                c_root.as_ptr(),
+                since_id,
+                &mut collector as *mut ReplayCollector as *mut libc::c_void,
+                on_fsevent_dirty,
+            )
+        };
+        if rc != 0 || collector.aborted {
+            return None;
+        }
+    }
+
+    Some((current_event_id, collector.dirty_dirs))
 }
 
 /// Attempts `< 80ms` warm load from `.bwcache` + macOS `FSEvents` dirty-directory incremental replay!
@@ -193,7 +273,21 @@ pub fn try_load_incremental_arena(
     let root_str = canonical_root.to_str()?;
     let snap_path = snapshot_file_path(&vol.volume_uuid, root_str)?;
     let raw = fs::read(&snap_path).ok()?;
+    let (arena, changed) = restore_snapshot(&raw, root_str, vol, pending_changes)?;
+    arena.scan_duration_ms.store(started.elapsed().as_millis() as u64, Ordering::Release);
+    if changed {
+        let copy = Arc::clone(&arena);
+        std::thread::spawn(move || save_arena_snapshot(&copy));
+    }
+    Some(arena)
+}
 
+fn restore_snapshot(
+    raw: &[u8],
+    root_str: &str,
+    vol: &BWVolumeProfile,
+    changes: impl FnOnce(&str, u64) -> Option<(u64, HashSet<String>)>,
+) -> Option<(Arc<ProgressiveArena>, bool)> {
     let hdr_size = std::mem::size_of::<SnapshotHeader>();
     if raw.len() < hdr_size {
         return None;
@@ -233,60 +327,7 @@ pub fn try_load_incremental_arena(
         return None;
     }
 
-    // 1. Query macOS FSEvents persistent kernel journal BEFORE materializing nodes!
-    struct ReplayCollector {
-        dirty_dirs: HashSet<String>,
-        aborted: bool,
-    }
-
-    extern "C" fn on_fsevent_dirty(
-        raw_ctx: *mut libc::c_void,
-        raw_path: *const libc::c_char,
-        must_rescan_subdirs: i32,
-        wrapped_or_root_changed: i32,
-    ) {
-        unsafe {
-            let col = &mut *(raw_ctx as *mut ReplayCollector);
-            if col.aborted {
-                return;
-            }
-            if wrapped_or_root_changed != 0 || must_rescan_subdirs != 0 {
-                // Coalesced subtree event or journal wrap -> fall back to clean progressive scan
-                col.aborted = true;
-                return;
-            }
-            if !raw_path.is_null() {
-                if let Ok(s) = CStr::from_ptr(raw_path).to_str() {
-                    let trimmed = s.trim_end_matches('/');
-                    let norm = if trimmed.is_empty() { "/" } else { trimmed };
-                    col.dirty_dirs.insert(norm.to_string());
-                    if col.dirty_dirs.len() > MAX_INCREMENTAL_DIRTY_DIRS {
-                        col.aborted = true;
-                    }
-                }
-            }
-        }
-    }
-
-    let c_root = CString::new(root_str).ok()?;
-    let mut collector = ReplayCollector {
-        dirty_dirs: HashSet::with_capacity(64),
-        aborted: false,
-    };
-    let current_event_id = unsafe { bw_fsevents_current_id() };
-    if current_event_id > hdr.fsevents_id {
-        let rc = unsafe {
-            bw_fsevents_replay_since(
-                c_root.as_ptr(),
-                hdr.fsevents_id,
-                &mut collector as *mut ReplayCollector as *mut libc::c_void,
-                on_fsevent_dirty,
-            )
-        };
-        if rc != 0 || collector.aborted {
-            return None;
-        }
-    }
+    let (current_event_id, dirty_dirs) = changes(root_str, hdr.fsevents_id)?;
 
     // 2. Restore flat binary nodes into ProgressiveArena in ~5-15ms!
     let arena = Arc::new(ProgressiveArena::new(
@@ -310,14 +351,21 @@ pub fn try_load_incremental_arena(
             return None;
         }
         let name_str = std::str::from_utf8(&str_blob[s_start..s_end]).ok()?;
+        if i == 0 {
+            if pn.parent_id != u32::MAX || pn.depth != 0 { return None; }
+        } else if (pn.parent_id as usize) >= i || name_str.contains('/')
+            || name_str.is_empty() || matches!(name_str, "." | "..") {
+            return None;
+        }
         let parent_opt = if pn.parent_id == u32::MAX {
             None
         } else {
             Some(pn.parent_id)
         };
         let is_dir = (pn.comp_flags & COMP_FLAG_IS_DIR) != 0;
-        let id = arena.alloc_node(parent_opt, name_str, pn.depth, is_dir, false, pn.path_ctx_flags, 0)?;
+        let id = arena.alloc_node(parent_opt, name_str, pn.depth, is_dir, pn.latest_mtime, pn.path_ctx_flags)?;
         let live = arena.get_raw(id)?;
+        live.pending_work.store(0, Ordering::Relaxed);
         live.comp.comp_flags.store(pn.comp_flags, Ordering::Relaxed);
         live.size_bytes.store(pn.size_bytes, Ordering::Relaxed);
         live.shared_bytes.store(pn.shared_bytes, Ordering::Relaxed);
@@ -328,8 +376,14 @@ pub fn try_load_incremental_arena(
         live.own_file_count.store(pn.own_file_count, Ordering::Relaxed);
         live.file_count.store(pn.file_count, Ordering::Relaxed);
         live.dir_count.store(pn.dir_count, Ordering::Relaxed);
-        live.latest_mtime.store(pn.latest_mtime, Ordering::Relaxed);
-        live.cached_verdict.store(pn.cached_verdict, Ordering::Relaxed);
+        live.comp.evidence.store(pn.evidence, Ordering::Relaxed);
+        live.comp.change_token.store(pn.change_token, Ordering::Relaxed);
+        live.comp.project_markers.store(pn.project_markers, Ordering::Relaxed);
+        live.comp.project_token.store(pn.project_token, Ordering::Relaxed);
+        live.comp.receipt_ns.store(pn.receipt_ns, Ordering::Relaxed);
+        live.comp.record_ns.store(pn.record_ns, Ordering::Relaxed);
+        live.comp.payload_ns.store(pn.payload_ns, Ordering::Relaxed);
+        live.comp.project_mtime_ns.store(pn.project_mtime_ns, Ordering::Relaxed);
         for b in 0..8 {
             live.comp.bucket_bytes[b].store(pn.bucket_bytes[b], Ordering::Relaxed);
             live.comp.bucket_counts[b].store(pn.bucket_counts[b], Ordering::Relaxed);
@@ -340,12 +394,16 @@ pub fn try_load_incremental_arena(
     }
 
     // 3. Apply FSEvents incremental dirty-directory patches!
-    if !collector.dirty_dirs.is_empty() {
+    if !dirty_dirs.is_empty() {
         let mut buf = vec![0u8; 131_072 + 64];
         let cutoff_90d = now_unix - 90 * 86_400;
         let cutoff_180d = now_unix - 180 * 86_400;
 
-        for dirty_path in &collector.dirty_dirs {
+        // Process children before their parents. A dirty directory can contain
+        // a new backup or a changed manifest even if byte counts did not change.
+        let mut dirty: Vec<_> = dirty_dirs.iter().collect();
+        dirty.sort_unstable_by_key(|p| std::cmp::Reverse(p.len()));
+        for dirty_path in dirty {
             let path_obj = Path::new(dirty_path);
             if !path_obj.exists() {
                 let _ = arena.prune_paths(std::slice::from_ref(dirty_path));
@@ -365,7 +423,6 @@ pub fn try_load_incremental_arena(
             }
 
             // Check if any previously recorded child directories were deleted or new subdirs appeared
-            let mut new_subdirs_found = false;
             struct CheckCtx<'a> {
                 arena: &'a ProgressiveArena,
                 dir_id: u32,
@@ -379,15 +436,20 @@ pub fn try_load_incremental_arena(
                 name_len: u32,
                 _dev: i32,
                 _entry_hint: u32,
-                _flags: u32,
+                _modified: i64,
+                child_signals: u32,
             ) {
                 unsafe {
                     let c = &mut *(raw_ctx as *mut CheckCtx<'_>);
                     let slice = std::slice::from_raw_parts(raw_name as *const u8, name_len as usize);
-                    let Ok(sname) = std::str::from_utf8(slice) else { return };
+                    let Ok(sname) = std::str::from_utf8(slice) else {
+                        c.unknown_subdir = true;
+                        return;
+                    };
                     let mut matched = None;
                     for ch in c.arena.children_of(c.dir_id) {
                         if ch.is_dir() && c.arena.node_name(ch) == sname {
+                            ch.comp.evidence.fetch_or(child_signals, Ordering::Relaxed);
                             matched = Some(ch.id);
                             break;
                         }
@@ -421,6 +483,7 @@ pub fn try_load_incremental_arena(
                     vol.apfs_data_dev,
                     root_str == "/",
                     dir_node.depth,
+                    crate::model::features::inspect_origin(dir_node.path_ctx_flags),
                     cutoff_90d,
                     cutoff_180d,
                     u64::MAX, // fold own files for fast delta check
@@ -432,14 +495,11 @@ pub fn try_load_incremental_arena(
                     None,
                 )
             };
-            if rc < 0 || cctx.unknown_subdir {
+            // Replaying one directory cannot reconstruct the volume-wide
+            // ownership of shared inodes. Fall back to a complete dedup pass.
+            if rc < 0 || cctx.unknown_subdir || summary.has_hardlinks != 0 {
                 return None;
             }
-            new_subdirs_found |= cctx.unknown_subdir;
-            if new_subdirs_found {
-                return None;
-            }
-
             // Prune any child directories that disappeared inside this dirty directory
             for ch in arena.children_of(dir_id) {
                 if ch.is_dir() && !cctx.seen_children.contains(&ch.id) {
@@ -458,12 +518,27 @@ pub fn try_load_incremental_arena(
                 .own_small_files_count
                 .store(summary.own_file_count, Ordering::Relaxed);
 
-            // Hide stale materialized file children of this dirty directory since own_small folded all current files
-            for ch in arena.children_of(dir_id) {
-                if !ch.is_dir() {
-                    ch.is_deleted.store(true, Ordering::Release);
+            // This arena is still private. Rebuild the entire composition of the
+            // changed directory from its new local summary and surviving subtrees.
+            let mut comp = summary.composition(false);
+            let meta = fs::symlink_metadata(path_obj).ok()?;
+            comp.evidence |= evidence::path_signals(path_obj, &meta);
+            let mut modified = summary.latest_mtime.max(meta.mtime());
+            for child in arena.children_of(dir_id) {
+                if !child.is_dir() {
+                    // File bytes were folded into own_small above.
+                    child.is_deleted.store(true, Ordering::Release);
+                    continue;
                 }
+                let child_comp = child.comp.snapshot();
+                comp.merge_from(&child_comp);
+                if child_comp.has_project_manifest {
+                    comp.evidence |= evidence::NESTED_MANIFEST;
+                }
+                modified = modified.max(child.latest_mtime.load(Ordering::Relaxed));
             }
+            dir_node.comp.replace_directory(&comp, &summary);
+            dir_node.latest_mtime.store(modified, Ordering::Relaxed);
 
             let new_own_bytes = summary.own_total_bytes;
             let new_own_files = summary.own_file_count as u64;
@@ -483,10 +558,12 @@ pub fn try_load_incremental_arena(
                     let diff = old_own_files - new_own_files;
                     crate::scanner::arena::atomic_saturating_sub(&anc.file_count, diff);
                 }
-                if summary.latest_mtime > 0 {
-                    anc.latest_mtime.fetch_max(summary.latest_mtime, Ordering::Relaxed);
+                if cur != dir_id {
+                    // A size delta cannot prove the composition of an unvisited
+                    // ancestor. Do not use it for whole-folder recommendations.
+                    anc.latest_mtime.fetch_max(modified, Ordering::Relaxed);
+                    anc.comp.evidence.fetch_or(evidence::INCOMPLETE, Ordering::Relaxed);
                 }
-                anc.cached_verdict.store(0, Ordering::Relaxed);
                 cur = anc.parent_id;
             }
         }
@@ -495,17 +572,179 @@ pub fn try_load_incremental_arena(
     arena.fsevents_id.store(current_event_id, Ordering::Release);
     arena.from_incremental_cache.store(true, Ordering::Release);
     arena.is_scanning.store(false, Ordering::Release);
-    arena
-        .scan_duration_ms
-        .store(started.elapsed().as_millis() as u64, Ordering::Release);
+    Some((arena, !dirty_dirs.is_empty()))
+}
 
-    // Refresh persisted cache timestamp & eventId if we applied dirty deltas
-    if !collector.dirty_dirs.is_empty() {
-        let arena_clone = Arc::clone(&arena);
-        std::thread::spawn(move || {
-            save_arena_snapshot(&arena_clone);
-        });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TinyDecisionModel;
+    use crate::scanner::{probe_volume, scan_directory_parallel, LiveScanState};
+
+    #[test]
+    fn warm_snapshot_replays_evidence_even_when_byte_counts_match() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let temp = std::env::temp_dir().canonicalize().unwrap().join(format!("byteward-warm-{nonce}"));
+        let root = temp.join("workspace");
+        let target = root.join("target");
+        let child = target.join("deps");
+        fs::create_dir_all(&child).unwrap();
+        let modules = root.join("node_modules");
+        let package = modules.join("table");
+        fs::create_dir_all(&package).unwrap();
+        let js_manifest = root.join("package.json");
+        let lock = root.join("package-lock.json");
+        let receipt = modules.join(".package-lock.json");
+        let nested = package.join("package.json");
+        let js = package.join("index.js");
+        for file in [&js_manifest, &lock, &receipt, &nested] {
+            fs::write(file, b"{}").unwrap();
+        }
+        fs::write(&js, vec![7; 131_072]).unwrap();
+        let sources = root.join("src");
+        let module = sources.join("nested");
+        fs::create_dir_all(&module).unwrap();
+        let source = module.join("lib.rs");
+        fs::write(&source, b"fn demo() {}").unwrap();
+        let manifest = root.join("Cargo.toml");
+        let object = child.join("example.o");
+        fs::write(&manifest, b"[package]").unwrap();
+        fs::write(&object, vec![3; 1024 * 128]).unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
+        for path in [&source, &module, &sources, &manifest, &object, &child, &target,
+            &js_manifest, &lock, &receipt, &nested, &js, &package, &modules] {
+            fs::File::open(path).unwrap().set_modified(old).unwrap();
+        }
+        let volume = probe_volume(&root).unwrap();
+        let state = Arc::new(LiveScanState::default());
+        let full = scan_directory_parallel(&root, 2, &state).unwrap();
+        full.fsevents_id.store(123, Ordering::Release);
+        let path = temp.join("sample.bwcache");
+        write_snapshot(&full, &path);
+        let raw = fs::read(&path).unwrap();
+        let load = |dirty: &[&Path]| {
+            restore_snapshot(&raw, root.to_str().unwrap(), &volume, |_, since| {
+                assert_eq!(since, 123);
+                Some((124, dirty.iter().map(|p| p.to_string_lossy().into_owned()).collect()))
+            }).unwrap().0
+        };
+        let model = TinyDecisionModel::load_embedded();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let target_of = |arena: &ProgressiveArena| {
+            arena.snapshot_disk_node(arena.find_by_path(target.to_str().unwrap()).unwrap()).unwrap()
+        };
+        let cold = target_of(&full);
+        let restored_arena = load(&[]);
+        let warm = target_of(&restored_arena);
+        for arena in [&full, &restored_arena] {
+            let root_node = arena.snapshot_disk_node(0).unwrap();
+            assert_ne!(root_node.comp.evidence & evidence::OUTPUT_TREE, 0);
+            assert_ne!(root_node.comp.evidence & evidence::DEPENDENCY_TREE, 0);
+        }
+        assert!(model.evaluate_node(&warm).recommended(0.65));
+        assert_ne!(cold.comp.change_token, 0);
+        assert_eq!(cold.comp.change_token, warm.comp.change_token);
+        assert_eq!(cold.comp.parent_project.markers, warm.comp.parent_project.markers);
+        assert_eq!(cold.comp.parent_project.modified, warm.comp.parent_project.modified);
+
+        use crate::model::policy::Recovery;
+        assert_eq!(model.evaluate_node(&warm).recovery, Recovery::ProjectBuild);
+        assert!(model.evaluate_node(&warm).bulk_selectable(0.65));
+        assert_eq!(cold.selection_token(now), warm.selection_token(now));
+
+        // Replacing just a sibling source while restoring its mtime must
+        // invalidate consent, even when the build itself is unchanged.
+        fs::write(&source, b"fn test() {}").unwrap();
+        fs::File::open(&source).unwrap().set_modified(old).unwrap();
+        let updated = target_of(&load(&[&root, &sources, &module]));
+        let fresh = target_of(&scan_directory_parallel(&root, 2, &state).unwrap());
+        assert_eq!(cold.comp.change_token, updated.comp.change_token);
+        assert_ne!(cold.selection_token(now), updated.selection_token(now));
+        assert_eq!(fresh.selection_token(now), updated.selection_token(now));
+        assert_eq!(model.evaluate_node(&updated).recovery, Recovery::ProjectBuild);
+        fs::write(&source, []).unwrap();
+        fs::File::open(&source).unwrap().set_modified(old).unwrap();
+        let empty_source = target_of(&load(&[&root, &sources, &module]));
+        assert_eq!(model.evaluate_node(&empty_source).recovery, Recovery::MissingSource);
+        assert!(!model.evaluate_node(&empty_source).bulk_selectable(0.));
+        fs::write(&source, b"fn demo() {}").unwrap();
+        fs::File::open(&source).unwrap().set_modified(old).unwrap();
+
+        let installation = |arena: &ProgressiveArena| {
+            arena.snapshot_disk_node(arena.find_by_path(modules.to_str().unwrap()).unwrap()).unwrap()
+        };
+        let first = installation(&full);
+        let restored = installation(&load(&[]));
+        assert_eq!(first.selection_token(now), restored.selection_token(now));
+        assert_eq!(first.comp.parent_project.input_ns, restored.comp.parent_project.input_ns);
+        assert_eq!(first.comp.installation.receipt_ns, restored.comp.installation.receipt_ns);
+        assert_eq!(first.comp.installation.payload_ns, restored.comp.installation.payload_ns);
+        let hint = model.evaluate_node(&restored);
+        assert_eq!(hint.recovery, Recovery::InstalledDependency);
+        assert!(!hint.bulk_selectable(0.0));
+
+        // Modify the lock alone. The directory size, payload timestamps and
+        // classifier features are unchanged, but the installation is now stale.
+        fs::write(&lock, b"[]").unwrap();
+        fs::File::open(&lock).unwrap().set_modified(old + std::time::Duration::from_millis(10)).unwrap();
+        let stale = installation(&load(&[&root]));
+        assert_eq!(first.size_bytes, stale.size_bytes);
+        assert_eq!(first.comp.change_token, stale.comp.change_token);
+        assert_ne!(first.selection_token(now), stale.selection_token(now));
+        assert_eq!(model.evaluate_node(&stale).recovery, Recovery::Dependency);
+        fs::File::open(&lock).unwrap().set_modified(old).unwrap();
+        fs::write(&receipt, []).unwrap();
+        fs::File::open(&receipt).unwrap().set_modified(old).unwrap();
+        let missing = installation(&load(&[&modules, &root]));
+        assert_eq!(missing.comp.installation.receipt_ns, 0);
+        assert_eq!(model.evaluate_node(&missing).recovery, Recovery::Dependency);
+
+        // No regular data was added. These entries must still change the
+        // safety decision on a partial replay and keep the target size stable.
+        use std::os::unix::fs::symlink;
+        let entry = child.join("ref");
+        symlink(&root, &entry).unwrap();
+        let linked = target_of(&load(&[&target, &child]));
+        assert_eq!(linked.size_bytes, cold.size_bytes);
+        assert_ne!(linked.comp.evidence & evidence::LINKED, 0);
+        assert!(!model.evaluate_node(&linked).bulk_selectable(0.0));
+        fs::remove_file(&entry).unwrap();
+        let backup = child.join("work.bak");
+        fs::create_dir(&backup).unwrap();
+        let with_backup = target_of(&load(&[&target, &child]));
+        assert_eq!(with_backup.size_bytes, cold.size_bytes);
+        assert_ne!(with_backup.comp.evidence & evidence::BACKUP, 0);
+        fs::remove_dir(&backup).unwrap();
+
+        fs::write(child.join(".env.local"), []).unwrap();
+        let incomplete = target_of(&load(&[&child]));
+        assert_eq!(incomplete.size_bytes, cold.size_bytes);
+        assert_ne!(incomplete.comp.evidence & evidence::INCOMPLETE, 0);
+        assert!(!model.evaluate_node(&incomplete).recommended(0.0));
+        let replay = target_of(&load(&[&target, &child]));
+        assert_ne!(replay.comp.evidence & evidence::PRIVATE, 0);
+        assert!(model.evaluate_node(&replay).hard_protected);
+        assert_ne!(replay.comp.change_token, cold.comp.change_token);
+        let rescanned = scan_directory_parallel(&root, 3, &state).unwrap();
+        assert_eq!(replay.comp.change_token, target_of(&rescanned).comp.change_token);
+        fs::write(&manifest, b"[package]").unwrap();
+        let active = target_of(&load(&[&root]));
+        assert!(!model.evaluate_node(&active).recommended(0.0));
+
+        let reject = |bytes: &[u8]| {
+            assert!(restore_snapshot(bytes, root.to_str().unwrap(), &volume, |_, _| {
+                panic!("invalid snapshot must be rejected before replay")
+            }).is_none());
+        };
+        for n in [0, 7, std::mem::size_of::<SnapshotHeader>() - 1, raw.len() / 2, raw.len() - 1] {
+            reject(&raw[..n]);
+        }
+        let mut legacy = raw.clone();
+        for magic in [*b"BWCACHE2", *b"BWCACHE3", *b"BWCACHE4", *b"BWCACHE5", *b"BWCACHE6", *b"BWCACHE7", *b"BWCACHE8", *b"BWCACHE9", *b"BWCACHEX"] {
+            legacy[..8].copy_from_slice(&magic);
+            reject(&legacy);
+        }
+        assert!(restore_snapshot(&raw, root.to_str().unwrap(), &volume, |_, _| None).is_none());
+        fs::remove_dir_all(temp).unwrap();
     }
-
-    Some(arena)
 }

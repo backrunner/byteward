@@ -1,5 +1,6 @@
 pub mod arena;
 pub mod dedup;
+pub mod evidence;
 pub mod snapshot;
 pub mod treemap;
 
@@ -17,6 +18,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
@@ -65,7 +67,43 @@ pub struct bw_dir_batch_summary_t {
     pub has_git_repo: u8,
     pub has_project_manifest: u8,
     pub permission_denied: u8,
-    pub reserved_pad: u8,
+    pub has_hardlinks: u8,
+    pub evidence: u32,
+    pub project_markers: u32,
+    pub project_mtime_ns: u64,
+    pub change_token: u64,
+    pub project_token: u64,
+    pub receipt_ns: u64,
+    pub record_ns: u64,
+    pub payload_ns: u64,
+}
+
+impl bw_dir_batch_summary_t {
+    pub fn composition(&self, failed: bool) -> NodeComposition {
+        let mut signals = self.evidence;
+        if failed || self.permission_denied != 0 || self.dataless_stub_count != 0 {
+            signals |= evidence::INCOMPLETE;
+        }
+        NodeComposition {
+            bucket_bytes: self.bucket_bytes,
+            bucket_counts: self.bucket_counts,
+            stale_90d_bytes: self.stale_90d_bytes,
+            stale_180d_bytes: self.stale_180d_bytes,
+            max_single_file_bytes: self.max_single_file_bytes,
+            has_git_repo: self.has_git_repo != 0,
+            has_hardlinks: self.has_hardlinks != 0,
+            has_project_manifest: self.has_project_manifest != 0,
+            evidence: signals,
+            change_token: self.change_token,
+            installation: evidence::Installation {
+                local_markers: self.project_markers,
+                receipt_ns: self.receipt_ns,
+                record_ns: self.record_ns,
+                payload_ns: self.payload_ns,
+            },
+            ..Default::default()
+        }
+    }
 }
 
 extern "C" {
@@ -97,6 +135,7 @@ extern "C" {
         apfs_data_dev: i32,
         is_slash_root: bool,
         depth: u16,
+        inspect_origin: bool,
         cutoff_90d: i64,
         cutoff_180d: i64,
         min_large_file_bytes: u64,
@@ -110,7 +149,8 @@ extern "C" {
                 name_len: u32,
                 dev: i32,
                 entry_count_hint: u32,
-                flags: u32,
+                mtime: i64,
+                child_signals: u32,
             ),
         >,
         large_file_cb: Option<
@@ -122,6 +162,7 @@ extern "C" {
                 mtime_sec: i64,
                 bucket: u32,
                 flags_info: u32,
+                change_token: u64,
             ),
         >,
         dedup_cb: Option<
@@ -130,6 +171,8 @@ extern "C" {
                 dev: i32,
                 dedup_id: u64,
                 is_clone: bool,
+                file_id: u64,
+                nlink: u32,
             ) -> bool,
         >,
     ) -> i32;
@@ -289,6 +332,7 @@ struct LargeFileCandidate {
     mtime: i64,
     bucket: u32,
     flags_info: u32,
+    change_token: u64,
     name: String,
 }
 
@@ -353,15 +397,14 @@ impl WorkerRollupBatch {
             entry.shared_bytes = entry.shared_bytes.saturating_add(shared_bytes);
             entry.purgeable_bytes = entry.purgeable_bytes.saturating_add(purgeable_bytes);
             entry.files = entry.files.saturating_add(files);
-            if cur == dir_id {
-                entry.dirs = entry.dirs.saturating_add(direct_subdirs);
-            } else {
-                entry.dirs = entry.dirs.saturating_add(direct_subdirs);
-            }
+            entry.dirs = entry.dirs.saturating_add(direct_subdirs);
             if latest_mtime > entry.latest_mtime {
                 entry.latest_mtime = latest_mtime;
             }
             entry.comp.merge_from(&comp);
+            if cur != dir_id && comp.has_project_manifest {
+                entry.comp.evidence |= evidence::NESTED_MANIFEST;
+            }
 
             let Some(n) = arena.get_raw(cur) else { break };
             cur = n.parent_id;
@@ -529,8 +572,14 @@ pub fn launch_progressive_scan(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| root_str.clone())
     };
-    let root_ctx_flags = compute_root_path_ctx_flags(&root_str, &root_name);
-    let _ = arena.alloc_node(None, &root_name, 0, true, false, root_ctx_flags, 1);
+    let root_ctx_flags = compute_root_path_ctx_flags(&root_str);
+    let meta = fs::symlink_metadata(&canonical_root).ok();
+    let modified = meta.as_ref().map_or(0, |m| m.mtime());
+    let _ = arena.alloc_node(None, &root_name, 0, true, modified, root_ctx_flags);
+    if let Some(root) = arena.get(0) {
+        let signals = meta.as_ref().map_or(evidence::INCOMPLETE, |m| evidence::path_signals(&canonical_root, m));
+        root.comp.evidence.fetch_or(signals, Ordering::Relaxed);
+    }
 
     // Publish the live ProgressiveArena IMMEDIATELY (at t < 2ms!) so SwiftUI can query & drill down progressively!
     if let Ok(mut guard) = arena_slot.write() {
@@ -607,8 +656,15 @@ pub fn scan_directory_parallel(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| root_str.clone())
     };
-    let root_ctx_flags = compute_root_path_ctx_flags(&root_str, &root_name);
-    let _ = arena.alloc_node(None, &root_name, 0, true, false, root_ctx_flags, 1);
+    arena.fsevents_id.store(unsafe { bw_fsevents_current_id() }, Ordering::Release);
+    let root_ctx_flags = compute_root_path_ctx_flags(&root_str);
+    let meta = fs::symlink_metadata(&canonical_root).ok();
+    let modified = meta.as_ref().map_or(0, |m| m.mtime());
+    let _ = arena.alloc_node(None, &root_name, 0, true, modified, root_ctx_flags);
+    if let Some(root) = arena.get(0) {
+        let signals = meta.as_ref().map_or(evidence::INCOMPLETE, |m| evidence::path_signals(&canonical_root, m));
+        root.comp.evidence.fetch_or(signals, Ordering::Relaxed);
+    }
 
     let num_threads = if max_threads == 0 {
         vol.recommended_threads
@@ -643,9 +699,6 @@ fn run_progressive_workers(
         .unwrap_or(0);
     let cutoff_90d = now_unix - 90 * 86_400;
     let cutoff_180d = now_unix - 180 * 86_400;
-
-    let home_dir = std::env::var("HOME").unwrap_or_default();
-    let home_trimmed = home_dir.trim_end_matches('/');
 
     let pool = PriorityWorkPool::new(0);
     let dedup = SimdDedupSet::new();
@@ -815,10 +868,11 @@ fn run_progressive_workers(
 
                     struct DirCallbackState<'a> {
                         dedup: &'a SimdDedupSet,
-                        subdirs: Vec<String>,
+                        subdirs: Vec<(String, i64, u32)>,
                         top_large_files: BinaryHeap<Reverse<LargeFileCandidate>>,
                         overflow_small_bytes: u64,
                         overflow_small_count: u32,
+                        invalid_name: bool,
                     }
 
                     extern "C" fn on_subdir(
@@ -827,14 +881,18 @@ fn run_progressive_workers(
                         name_len: u32,
                         _dev: i32,
                         _entry_hint: u32,
-                        _flags: u32,
+                        mtime: i64,
+                        child_signals: u32,
                     ) {
                         unsafe {
                             let st = &mut *(raw_ctx as *mut DirCallbackState<'_>);
                             let bytes =
                                 std::slice::from_raw_parts(raw_name as *const u8, name_len as usize);
-                            let s = String::from_utf8_lossy(bytes).into_owned();
-                            st.subdirs.push(s);
+                            let Ok(name) = std::str::from_utf8(bytes) else {
+                                st.invalid_name = true;
+                                return;
+                            };
+                            st.subdirs.push((name.to_owned(), mtime, child_signals));
                         }
                     }
 
@@ -846,6 +904,7 @@ fn run_progressive_workers(
                         mtime_sec: i64,
                         bucket: u32,
                         flags_info: u32,
+                        change_token: u64,
                     ) {
                         unsafe {
                             let st = &mut *(raw_ctx as *mut DirCallbackState<'_>);
@@ -869,13 +928,19 @@ fn run_progressive_workers(
                             }
                             let bytes =
                                 std::slice::from_raw_parts(raw_name as *const u8, name_len as usize);
-                            let name = String::from_utf8_lossy(bytes).into_owned();
+                            let Ok(name) = std::str::from_utf8(bytes) else {
+                                st.invalid_name = true;
+                                st.overflow_small_count = st.overflow_small_count.saturating_add(1);
+                                st.overflow_small_bytes = st.overflow_small_bytes.saturating_add(alloc_bytes);
+                                return;
+                            };
                             st.top_large_files.push(Reverse(LargeFileCandidate {
                                 bytes: alloc_bytes,
                                 mtime: mtime_sec,
                                 bucket,
                                 flags_info,
-                                name,
+                                change_token,
+                                name: name.to_owned(),
                             }));
                         }
                     }
@@ -885,6 +950,8 @@ fn run_progressive_workers(
                         dev: i32,
                         dedup_id: u64,
                         is_clone: bool,
+                        _file_id: u64,
+                        _nlink: u32,
                     ) -> bool {
                         unsafe {
                             let st = &*(raw_ctx as *mut DirCallbackState<'_>);
@@ -899,6 +966,7 @@ fn run_progressive_workers(
                         top_large_files: BinaryHeap::with_capacity(MAX_INDIVIDUAL_FILES_PER_DIR + 1),
                         overflow_small_bytes: 0,
                         overflow_small_count: 0,
+                        invalid_name: false,
                     };
 
                     let opened_fd_or_rc = if task.parent_fd >= 0 && task.rel_c_name.is_some() {
@@ -913,6 +981,7 @@ fn run_progressive_workers(
                                 vol_ref.apfs_data_dev,
                                 is_slash_root,
                                 depth,
+                                crate::model::features::inspect_origin(dir_ctx_flags),
                                 cutoff_90d,
                                 cutoff_180d,
                                 INDIVIDUAL_FILE_MIN_BYTES,
@@ -937,6 +1006,7 @@ fn run_progressive_workers(
                                     vol_ref.apfs_data_dev,
                                     is_slash_root,
                                     depth,
+                                    crate::model::features::inspect_origin(dir_ctx_flags),
                                     cutoff_90d,
                                     cutoff_180d,
                                     INDIVIDUAL_FILE_MIN_BYTES,
@@ -1003,6 +1073,14 @@ fn run_progressive_workers(
                         .own_file_count
                         .store(summary.own_file_count, Ordering::Relaxed);
 
+                    if cb_state.invalid_name {
+                        summary.evidence |= evidence::INCOMPLETE;
+                        summary.project_markers |= evidence::UNVERIFIED_PROJECT;
+                    }
+                    dir_node.comp.project_markers.store(summary.project_markers, Ordering::Relaxed);
+                    dir_node.comp.project_token.store(summary.project_token, Ordering::Relaxed);
+                    dir_node.comp.receipt_ns.store(summary.receipt_ns, Ordering::Relaxed);
+                    dir_node.comp.project_mtime_ns.store(summary.project_mtime_ns, Ordering::Relaxed);
                     let mut extra_cflags = 0u16;
                     if summary.has_git_repo != 0 {
                         extra_cflags |= COMP_FLAG_HAS_GIT;
@@ -1024,15 +1102,15 @@ fn run_progressive_workers(
                             &lf.name,
                             depth.saturating_add(1),
                             false,
-                            summary.has_project_manifest != 0,
+                            lf.mtime,
                             dir_ctx_flags,
-                            0,
                         ) {
                             if let Some(fnode) = arena_ref.get_raw(fid) {
                                 fnode.size_bytes.store(lf.bytes, Ordering::Relaxed);
                                 fnode.own_total_bytes.store(lf.bytes, Ordering::Relaxed);
                                 fnode.file_count.store(1, Ordering::Relaxed);
-                                fnode.latest_mtime.store(lf.mtime, Ordering::Relaxed);
+                                fnode.comp.change_token.store(lf.change_token, Ordering::Relaxed);
+                                fnode.comp.evidence.store(lf.flags_info >> 8, Ordering::Relaxed);
                                 let b_idx = (lf.bucket as usize) & 7;
                                 fnode.comp.bucket_bytes[b_idx].store(lf.bytes, Ordering::Relaxed);
                                 fnode.comp.bucket_counts[b_idx].store(1, Ordering::Relaxed);
@@ -1054,7 +1132,10 @@ fn run_progressive_workers(
                                 if fflags != 0 {
                                     fnode.comp.comp_flags.fetch_or(fflags, Ordering::Relaxed);
                                 }
+                                fnode.pending_work.store(0, Ordering::Release);
                             }
+                        } else {
+                            summary.evidence |= evidence::INCOMPLETE;
                         }
                     }
 
@@ -1072,31 +1153,24 @@ fn run_progressive_workers(
 
                     // Allocate & enqueue non-empty child directories BEFORE marking `dir_id` complete!
                     let valid_subdir_cnt = cb_state.subdirs.len();
-                    if valid_subdir_cnt > 0 && !state_ref.cancel_flag.load(Ordering::Relaxed) {
+                    let cancelled = state_ref.cancel_flag.load(Ordering::Relaxed);
+                    if valid_subdir_cnt > 0 && cancelled {
+                        summary.evidence |= evidence::INCOMPLETE;
+                        dir_node.comp.project_markers.fetch_or(evidence::UNVERIFIED_PROJECT, Ordering::Relaxed);
+                    }
+                    if valid_subdir_cnt > 0 && !cancelled {
                         let dname = arena_ref.node_name(dir_node);
                         let parent_is_library = dname.eq_ignore_ascii_case("library");
-                        let parent_is_slash = is_slash_root && dir_id == 0;
-                        let parent_is_home = !home_trimmed.is_empty() && {
-                            if dir_id == 0 {
-                                arena_ref.root_path.trim_end_matches('/') == home_trimmed
-                            } else if depth <= 2 {
-                                arena_ref.reconstruct_path(dir_id) == home_trimmed
-                            } else {
-                                false
-                            }
-                        };
                         let parent_is_cold = depth >= 1
                             && matches!(dname, "System" | "usr" | "bin" | "sbin" | ".git");
                         let focus_now = state_ref.focus_node_id.load(Ordering::Relaxed);
 
                         let mut created_children: Vec<(u32, String, u8)> =
                             Vec::with_capacity(valid_subdir_cnt);
-                        for sub_name in cb_state.subdirs {
+                        for (sub_name, modified, child_signals) in cb_state.subdirs {
                             let child_ctx = inherit_child_path_ctx_flags(
                                 dir_ctx_flags,
                                 parent_is_library,
-                                parent_is_slash,
-                                parent_is_home,
                                 &sub_name,
                             );
                             if let Some(cid) = arena_ref.alloc_node(
@@ -1104,10 +1178,14 @@ fn run_progressive_workers(
                                 &sub_name,
                                 depth.saturating_add(1),
                                 true,
-                                summary.has_project_manifest != 0,
+                                modified,
                                 child_ctx,
-                                1,
                             ) {
+                                if child_signals != 0 {
+                                    if let Some(child) = arena_ref.get(cid) {
+                                        child.comp.evidence.fetch_or(child_signals, Ordering::Relaxed);
+                                    }
+                                }
                                 let tier = classify_subdir_tier(
                                     arena_ref,
                                     cid,
@@ -1117,6 +1195,9 @@ fn run_progressive_workers(
                                     focus_now,
                                 );
                                 created_children.push((cid, sub_name, tier));
+                            } else {
+                                summary.evidence |= evidence::INCOMPLETE;
+                                dir_node.comp.project_markers.fetch_or(evidence::UNVERIFIED_PROJECT, Ordering::Relaxed);
                             }
                         }
 
@@ -1200,16 +1281,7 @@ fn run_progressive_workers(
                         unsafe { bw_close_fd(this_dir_fd) };
                     }
 
-                    let dir_comp = NodeComposition {
-                        bucket_bytes: summary.bucket_bytes,
-                        bucket_counts: summary.bucket_counts,
-                        stale_90d_bytes: summary.stale_90d_bytes,
-                        stale_180d_bytes: summary.stale_180d_bytes,
-                        max_single_file_bytes: summary.max_single_file_bytes,
-                        has_git_repo: summary.has_git_repo != 0,
-                        has_project_manifest: summary.has_project_manifest != 0,
-                        parent_has_manifest: false,
-                    };
+                    let dir_comp = summary.composition(opened_fd_or_rc < 0);
 
                     let direct_subdirs_total =
                         (valid_subdir_cnt as u64) + (summary.empty_subdirs_count as u64);
@@ -1221,7 +1293,7 @@ fn run_progressive_workers(
                         summary.purgeable_bytes,
                         summary.own_file_count as u64,
                         direct_subdirs_total,
-                        summary.latest_mtime,
+                        summary.latest_mtime.max(dir_node.latest_mtime.load(Ordering::Relaxed)),
                         dir_comp,
                     );
 

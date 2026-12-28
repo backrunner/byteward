@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-pub const INPUT_DIM_CONST: usize = 88;
+pub const INPUT_DIM_CONST: usize = super::features::INPUT_DIM;
 pub const HIDDEN_DIM_CONST: usize = 24;
 pub const NUM_CLASSES_CONST: usize = 4;
 pub const FUSED_OUT_DIM: usize = HIDDEN_DIM_CONST + NUM_CLASSES_CONST; // 28
@@ -49,7 +49,7 @@ pub struct FlatGbdtNode {
     pub threshold_or_val: f32,
 }
 
-/// 64-byte cache-line aligned fused matrix [28 x 88] combining W1 (24x88) and W_lin (4x88)
+/// 64-byte cache-line aligned fused matrix [28 x 96] combining W1 and W_lin
 /// for single-pass Apple Silicon AMX (`Accelerate` `cblas_sgemm`) and ARM64 NEON FMA evaluation.
 #[repr(C, align(64))]
 #[derive(Clone)]
@@ -73,33 +73,27 @@ pub struct CompiledWeights {
 
 impl CompiledWeights {
     pub fn from_raw(raw: ModelWeights) -> Self {
+        assert_eq!(raw.dense_dim, super::features::DENSE_DIM);
+        assert_eq!(raw.hash_dim, super::features::HASH_DIM);
+        assert_eq!(raw.hidden_dim, HIDDEN_DIM_CONST);
+        assert_eq!(raw.num_classes, NUM_CLASSES_CONST);
+        assert_eq!(raw.class_names, super::CLASS_NAMES);
+        assert_eq!(raw.gbdt_trees.len(), NUM_CLASSES_CONST);
+        assert_eq!(raw.w1.len(), HIDDEN_DIM_CONST);
+        assert_eq!(raw.w_lin.len(), NUM_CLASSES_CONST);
+        assert_eq!(raw.w2.len(), NUM_CLASSES_CONST);
+        assert!(raw.gbdt_trees.iter().all(|trees| trees.len() == 12));
         let mut fused_w = AlignedFusedMatrix {
             rows: [[0.0f32; INPUT_DIM_CONST]; FUSED_OUT_DIM],
         };
-        let mut b1 = [0.0f32; HIDDEN_DIM_CONST];
-        let mut b_lin = [0.0f32; NUM_CLASSES_CONST];
-        let mut w2 = [[0.0f32; HIDDEN_DIM_CONST]; NUM_CLASSES_CONST];
-
-        let h_lim = raw.hidden_dim.min(HIDDEN_DIM_CONST);
-        for j in 0..h_lim {
-            b1[j] = raw.b1.get(j).copied().unwrap_or(0.0);
-            if let Some(r) = raw.w1.get(j) {
-                let k_lim = r.len().min(INPUT_DIM_CONST);
-                fused_w.rows[j][..k_lim].copy_from_slice(&r[..k_lim]);
-            }
+        for (dst, src) in fused_w.rows.iter_mut().zip(raw.w1.iter().chain(&raw.w_lin)) {
+            dst.copy_from_slice(src);
         }
-
-        let c_lim = raw.num_classes.min(NUM_CLASSES_CONST);
-        for c in 0..c_lim {
-            b_lin[c] = raw.b_lin.get(c).copied().unwrap_or(0.0);
-            if let Some(rlin) = raw.w_lin.get(c) {
-                let k_lim = rlin.len().min(INPUT_DIM_CONST);
-                fused_w.rows[HIDDEN_DIM_CONST + c][..k_lim].copy_from_slice(&rlin[..k_lim]);
-            }
-            if let Some(rw2) = raw.w2.get(c) {
-                let j_lim = rw2.len().min(HIDDEN_DIM_CONST);
-                w2[c][..j_lim].copy_from_slice(&rw2[..j_lim]);
-            }
+        let b1 = raw.b1.try_into().expect("invalid hidden bias dimensions");
+        let b_lin = raw.b_lin.try_into().expect("invalid output bias dimensions");
+        let mut w2 = [[0.0f32; HIDDEN_DIM_CONST]; NUM_CLASSES_CONST];
+        for (dst, src) in w2.iter_mut().zip(&raw.w2) {
+            dst.copy_from_slice(src);
         }
 
         let mut flat_gbdt = Vec::with_capacity(256);
@@ -107,7 +101,7 @@ impl CompiledWeights {
         let lr = raw.gbdt_learning_rate;
 
         fn flatten_tree(node: &GbdtNode, lr: f32, out: &mut Vec<FlatGbdtNode>) -> u16 {
-            let idx = out.len() as u16;
+            let idx = u16::try_from(out.len()).expect("model tree index overflow");
             match node {
                 GbdtNode::Leaf { leaf } => {
                     out.push(FlatGbdtNode {
@@ -122,6 +116,7 @@ impl CompiledWeights {
                     left,
                     right,
                 } => {
+                    assert!(*feature < INPUT_DIM_CONST);
                     out.push(FlatGbdtNode {
                         feature: *feature as u16,
                         right_idx: 0,
@@ -135,12 +130,9 @@ impl CompiledWeights {
             idx
         }
 
-        for c in 0..c_lim {
-            if let Some(trees) = raw.gbdt_trees.get(c) {
-                for t in trees {
-                    let root_idx = flatten_tree(t, lr, &mut flat_gbdt);
-                    tree_roots[c].push(root_idx);
-                }
+        for (roots, trees) in tree_roots.iter_mut().zip(&raw.gbdt_trees) {
+            for tree in trees {
+                roots.push(flatten_tree(tree, lr, &mut flat_gbdt));
             }
         }
 
@@ -170,7 +162,7 @@ impl CompiledWeights {
                     acc += n.threshold_or_val;
                     break;
                 }
-                let feat_val = x.get(n.feature as usize).copied().unwrap_or(0.0);
+                let feat_val = x[n.feature as usize];
                 if feat_val <= n.threshold_or_val {
                     cur += 1;
                 } else {

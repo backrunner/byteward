@@ -2,19 +2,43 @@ use crate::scanner::arena::{
     DiskNode, EXT_BUCKET_ARCHIVE, EXT_BUCKET_BUILD, EXT_BUCKET_CACHE_LOG, EXT_BUCKET_DOCUMENT,
     EXT_BUCKET_MEDIA, EXT_BUCKET_SOURCE, EXT_BUCKET_WEIGHTS_DB,
 };
+use crate::scanner::evidence;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DENSE_DIM: usize = 24;
+pub const DENSE_DIM: usize = 32;
 pub const HASH_DIM: usize = 64;
-pub const INPUT_DIM: usize = DENSE_DIM + HASH_DIM; // 88
+pub const INPUT_DIM: usize = DENSE_DIM + HASH_DIM; // 96
 
 // Hereditary path context bitflags propagated O(1) down the directory tree (eliminates full-path string allocs!)
-pub const PATH_CTX_CACHES: u16          = 1 << 0;
-pub const PATH_CTX_LOGS: u16            = 1 << 1;
+pub const PATH_CTX_CACHES: u16 = 1 << 0;
+pub const PATH_CTX_LOGS: u16 = 1 << 1;
 pub const PATH_CTX_DOWNLOADS_TRASH: u16 = 1 << 2;
-pub const PATH_CTX_PRECIOUS_ROOT: u16   = 1 << 3;
-pub const PATH_CTX_INSIDE_ARTIFACT: u16 = 1 << 4;
-pub const PATH_CTX_HARD_PROTECTED: u16  = 1 << 5;
+pub const PATH_CTX_PRECIOUS_ROOT: u16 = 1 << 3;
+// Scanner-only context. Never fed into the 96-dimensional classifier.
+const PATH_CTX_ORIGIN: u16 = 1 << 4;
+
+pub(crate) fn inspect_origin(flags: u16) -> bool {
+    flags & PATH_CTX_ORIGIN != 0
+}
+
+/// Only trees that can enter a cleanup rule need file attribute names.
+/// Derive the component set directly from the catalogue so additions are
+/// covered. Matching elsewhere is conservative and never grants eligibility.
+fn origin_root(name: &str) -> bool {
+    use std::{collections::HashSet, sync::OnceLock};
+    static ROOTS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    name == ".cache"
+        || evidence::family(name) != 0
+        || ROOTS
+            .get_or_init(|| {
+                crate::rules::catalog::BUILTIN_CACHE_RULES
+                    .iter()
+                    .filter(|r| r.safety_tier != "review")
+                    .filter_map(|r| r.relative_path.rsplit('/').next())
+                    .collect()
+            })
+            .contains(name)
+}
 
 #[inline(always)]
 pub fn fnv1a_32(data: &[u8]) -> u32 {
@@ -29,14 +53,14 @@ pub fn fnv1a_32(data: &[u8]) -> u32 {
 /// Zero-allocation stack-buffered 3-gram & token feature hashing with ARM64 NEON 4-lane FNV-1a
 /// and NEON vectorized L2 normalization.
 pub fn extract_hash_ngrams(name: &str, out_slice: &mut [f32]) {
-    debug_assert_eq!(out_slice.len(), HASH_DIM);
+    assert_eq!(out_slice.len(), HASH_DIM);
     out_slice.fill(0.0);
     let trimmed = name.trim().as_bytes();
     if trimmed.is_empty() {
         return;
     }
 
-    // Lowercase & pad "^name$" on stack (cap to 124 chars so stack buffer is fixed 128B)
+    // Lowercase & pad "^name$" on stack (cap to 124 bytes so stack buffer is fixed 128B)
     let cap_len = trimmed.len().min(124);
     let mut lower_buf = [0u8; 128];
     let mut padded = [0u8; 128];
@@ -161,7 +185,6 @@ pub fn extract_hash_ngrams(name: &str, out_slice: &mut [f32]) {
                 j += 8;
             }
         }
-        return;
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -177,77 +200,32 @@ pub fn extract_hash_ngrams(name: &str, out_slice: &mut [f32]) {
 }
 
 /// Computes initial `path_ctx_flags` for a scan root path once at scan startup.
-pub fn compute_root_path_ctx_flags(root_path: &str, root_name: &str) -> u16 {
-    let lower = root_path.trim_end_matches('/').to_ascii_lowercase();
-    let mut flags = 0u16;
-    if crate::model::is_hard_protected_path(root_path, root_name) {
-        flags |= PATH_CTX_HARD_PROTECTED;
-    }
-    if lower.contains("/library/caches")
-        || lower.contains("/.cache/")
-        || lower.ends_with("/.cache")
-        || lower.starts_with("/private/var/folders")
-        || lower == "/tmp"
-        || lower.starts_with("/tmp/")
-    {
-        flags |= PATH_CTX_CACHES;
-    }
-    if lower.contains("/library/logs")
-        || lower.contains("diagnosticreports")
-        || lower.contains("crashreporter")
-    {
-        flags |= PATH_CTX_LOGS;
-    }
-    if lower.contains("/downloads") || lower.contains("/.trash") {
-        flags |= PATH_CTX_DOWNLOADS_TRASH;
-    }
-    if lower.contains("/documents")
-        || lower.contains("/desktop")
-        || lower.contains("/pictures")
-        || lower.contains("/movies")
-        || lower.contains("/music")
-    {
-        flags |= PATH_CTX_PRECIOUS_ROOT;
-    }
-    if lower.contains("/node_modules/") || lower.contains("/target/") || lower.ends_with("/node_modules") || lower.ends_with("/target") {
-        flags |= PATH_CTX_INSIDE_ARTIFACT;
+pub fn compute_root_path_ctx_flags(root_path: &str) -> u16 {
+    let mut flags = 0;
+    let mut library = false;
+    for part in root_path.split('/').filter(|s| !s.is_empty()) {
+        flags = inherit_child_path_ctx_flags(flags, library, part);
+        library = part.eq_ignore_ascii_case("library");
     }
     flags
 }
 
 /// Propagates `path_ctx_flags` from parent directory to child in O(1) using only child's short name!
 #[inline]
-pub fn inherit_child_path_ctx_flags(
-    parent_flags: u16,
-    parent_is_library: bool,
-    parent_is_slash_root: bool,
-    parent_is_home: bool,
-    child_name: &str,
-) -> u16 {
-    // Only hereditary flags propagate automatically; root-only hard protection (like "/" or "/Users" or "$HOME")
-    // should NOT blindly lock children like "/Users/me/Projects/target", EXCEPT truly recursive protected subtrees!
-    let mut flags = parent_flags & (PATH_CTX_CACHES | PATH_CTX_LOGS | PATH_CTX_DOWNLOADS_TRASH | PATH_CTX_PRECIOUS_ROOT | PATH_CTX_INSIDE_ARTIFACT);
-
-    let b = child_name.as_bytes();
-    if b.is_empty() || b.len() > 64 {
+pub fn inherit_child_path_ctx_flags(parent_flags: u16, parent_is_library: bool, child_name: &str) -> u16 {
+    let mut flags = parent_flags;
+    if !inspect_origin(flags) && origin_root(child_name) {
+        flags |= PATH_CTX_ORIGIN;
+    }
+    // Every relevant component is short. ASCII case folding keeps UTF-8 valid.
+    let mut buf = [0u8; 32];
+    if child_name.len() > buf.len() {
         return flags;
     }
-    let mut low_buf = [0u8; 64];
-    for i in 0..b.len() {
-        low_buf[i] = if b[i].is_ascii_uppercase() { b[i] | 0x20 } else { b[i] };
-    }
-    let low = unsafe { std::str::from_utf8_unchecked(&low_buf[..b.len()]) };
-
-    if parent_is_slash_root && matches!(low, "system" | "usr" | "bin" | "sbin") {
-        flags |= PATH_CTX_HARD_PROTECTED;
-    }
-    if matches!(low, ".git" | ".ssh" | ".gnupg" | "keychains" | "passwords" | "com~apple~clouddocs") {
-        flags |= PATH_CTX_HARD_PROTECTED;
-    }
-    if parent_is_home && matches!(low, "desktop" | "documents" | "downloads" | "pictures" | "movies" | "music" | "library") {
-        // The top-level user folder itself is protected, though its descendants won't inherit HARD_PROTECTED unless matched above!
-        flags |= PATH_CTX_HARD_PROTECTED;
-    }
+    let bytes = &mut buf[..child_name.len()];
+    bytes.copy_from_slice(child_name.as_bytes());
+    bytes.make_ascii_lowercase();
+    let low = std::str::from_utf8(bytes).unwrap();
     if low == ".cache" || (parent_is_library && low == "caches") {
         flags |= PATH_CTX_CACHES;
     }
@@ -260,30 +238,33 @@ pub fn inherit_child_path_ctx_flags(
     if matches!(low, "documents" | "desktop" | "pictures" | "movies" | "music") {
         flags |= PATH_CTX_PRECIOUS_ROOT;
     }
-    if matches!(low, "node_modules" | "target") {
-        flags |= PATH_CTX_INSIDE_ARTIFACT;
-    }
     flags
 }
 
-/// Fast zero-allocation feature extractor taking raw node metrics + hereditary `path_ctx_flags`.
-#[allow(clippy::too_many_arguments)]
-pub fn extract_features_from_parts(
-    name: &str,
-    size_bytes: u64,
-    file_count: u64,
-    latest_mtime: i64,
-    now_unix: i64,
-    bucket_bytes: &[u64; 8],
-    stale_90d_bytes: u64,
-    stale_180d_bytes: u64,
-    max_single_file_bytes: u64,
-    parent_has_manifest: bool,
-    has_project_manifest: bool,
-    has_git_repo: bool,
-    path_ctx_flags: u16,
-) -> [f32; INPUT_DIM] {
+pub fn extract_node_features(node: &DiskNode) -> [f32; INPUT_DIM] {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    extract_at(node, now)
+}
+
+pub fn extract_at(node: &DiskNode, now_unix: i64) -> [f32; INPUT_DIM] {
+    let flags = compute_root_path_ctx_flags(&node.path);
+    extract_with_context(node, flags, now_unix)
+}
+
+pub fn extract_with_context(node: &DiskNode, path_ctx_flags: u16, now_unix: i64) -> [f32; INPUT_DIM] {
     let mut x = [0.0f32; INPUT_DIM];
+    let name = node.name.as_str();
+    let size_bytes = node.size_bytes;
+    let file_count = node.file_count;
+    let latest_mtime = node.latest_mtime;
+    let comp = &node.comp;
+    let bucket_bytes = &comp.bucket_bytes;
+    let stale_90d_bytes = comp.stale_90d_bytes;
+    let stale_180d_bytes = comp.stale_180d_bytes;
+    let max_single_file_bytes = comp.max_single_file_bytes;
 
     let total_bytes = (size_bytes.max(1)) as f64;
     let size_mb = size_bytes as f64 / 1_048_576.0;
@@ -326,56 +307,42 @@ pub fn extract_features_from_parts(
     }
     x[14] = (entropy as f32).clamp(0.0, 1.0);
 
-    // Stack ASCII lowercase for short name checks
-    let nb = name.as_bytes();
-    let nlen = nb.len().min(64);
-    let mut low_buf = [0u8; 64];
-    for i in 0..nlen {
-        low_buf[i] = if nb[i].is_ascii_uppercase() { nb[i] | 0x20 } else { nb[i] };
-    }
-    let lower_name = unsafe { std::str::from_utf8_unchecked(&low_buf[..nlen]) };
+    // Never truncate a name inside a multibyte UTF-8 character.
+    let lower = name.to_ascii_lowercase();
+    x[15] = f32::from(name.starts_with('.') && lower != ".git");
+    let catalog_cache = path_ctx_flags & (PATH_CTX_LOGS | PATH_CTX_CACHES) == 0
+        && matches!(
+            crate::rules::catalog::location_tier(std::path::Path::new(&node.path)),
+            Some("safe" | "recreate_cost")
+        );
+    x[16] = f32::from(path_ctx_flags & PATH_CTX_CACHES != 0 || catalog_cache);
+    x[17] = if (path_ctx_flags & PATH_CTX_LOGS) != 0 {
+        1.0
+    } else {
+        0.0
+    };
+    x[18] = if (path_ctx_flags & PATH_CTX_DOWNLOADS_TRASH) != 0 {
+        1.0
+    } else {
+        0.0
+    };
 
-    x[15] = if lower_name.starts_with('.') && lower_name != ".git" { 1.0 } else { 0.0 };
-    x[16] = if (path_ctx_flags & PATH_CTX_CACHES) != 0 { 1.0 } else { 0.0 };
-    x[17] = if (path_ctx_flags & PATH_CTX_LOGS) != 0 { 1.0 } else { 0.0 };
-    x[18] = if (path_ctx_flags & PATH_CTX_DOWNLOADS_TRASH) != 0 { 1.0 } else { 0.0 };
+    x[19] = f32::from(path_ctx_flags & PATH_CTX_PRECIOUS_ROOT != 0);
+    x[20] = f32::from(comp.parent_project.has_manifest());
+    x[21] = f32::from(comp.has_project_manifest);
+    x[22] = f32::from(comp.has_git_repo);
+    x[23] = f32::from(node.is_dir && is_known_artifact_dirname(&lower));
+    x[24] = f32::from(comp.evidence & evidence::BACKUP != 0);
+    x[25] = f32::from(comp.evidence & evidence::OBJECT != 0);
+    x[26] = f32::from(comp.evidence & evidence::DATABASE != 0);
+    x[27] = f32::from(comp.evidence & evidence::MODEL != 0);
+    x[28] = f32::from(node.is_dir && comp.parent_project.matches(name));
+    x[29] = f32::from(node.is_dir && comp.parent_project.locked(name));
+    x[30] = f32::from(node.is_dir && matches!(lower.as_str(), "dist" | "build" | "out"));
+    x[31] = f32::from(node.is_dir);
 
-    let known_artifact_dir = nb.len() <= 64 && is_known_artifact_dirname(lower_name);
-    let in_precious = (path_ctx_flags & PATH_CTX_PRECIOUS_ROOT) != 0
-        && !known_artifact_dir
-        && (path_ctx_flags & PATH_CTX_INSIDE_ARTIFACT) == 0;
-
-    x[19] = if in_precious { 1.0 } else { 0.0 };
-    x[20] = if parent_has_manifest { 1.0 } else { 0.0 };
-    x[21] = if has_project_manifest { 1.0 } else { 0.0 };
-    x[22] = if has_git_repo { 1.0 } else { 0.0 };
-    x[23] = if known_artifact_dir { 1.0 } else { 0.0 };
-
-    extract_hash_ngrams(name, &mut x[DENSE_DIM..INPUT_DIM]);
+    extract_hash_ngrams(name, &mut x[DENSE_DIM..]);
     x
-}
-
-pub fn extract_node_features(node: &DiskNode) -> [f32; INPUT_DIM] {
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let ctx_flags = compute_root_path_ctx_flags(&node.path, &node.name);
-    extract_features_from_parts(
-        &node.name,
-        node.size_bytes,
-        node.file_count,
-        node.latest_mtime,
-        now_unix,
-        &node.comp.bucket_bytes,
-        node.comp.stale_90d_bytes,
-        node.comp.stale_180d_bytes,
-        node.comp.max_single_file_bytes,
-        node.comp.parent_has_manifest,
-        node.comp.has_project_manifest,
-        node.comp.has_git_repo,
-        ctx_flags,
-    )
 }
 
 pub fn is_known_artifact_dirname(lower_name: &str) -> bool {
@@ -413,4 +380,42 @@ pub fn is_known_artifact_dirname(lower_name: &str) -> bool {
             | "tmp"
             | "temp"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_scope_covers_every_automatic_location_without_touching_the_rest_of_the_disk() {
+        use crate::rules::catalog::BUILTIN_CACHE_RULES;
+        for rule in BUILTIN_CACHE_RULES
+            .iter()
+            .filter(|rule| rule.safety_tier != "review")
+        {
+            let sample = format!("/sample/{}/nested/a", rule.relative_path);
+            assert!(inspect_origin(compute_root_path_ctx_flags(&sample)), "{sample}");
+        }
+        for name in [
+            "target",
+            "node_modules",
+            ".venv",
+            "venv",
+            ".build",
+            ".next",
+            ".cache",
+            "__pycache__",
+        ] {
+            let sample = format!("/projects/demo/{name}/deep");
+            assert!(inspect_origin(compute_root_path_ctx_flags(&sample)), "{sample}");
+        }
+        for sample in [
+            "/",
+            "/Volumes/example/movies/2026",
+            "/sample/target-backup",
+            "/projects/demo/src",
+        ] {
+            assert!(!inspect_origin(compute_root_path_ctx_flags(sample)), "{sample}");
+        }
+    }
 }

@@ -157,11 +157,17 @@ BWStringBuffer bw_engine_scan_cache_rules_json(
     const char *extra_workspace_roots_json
 );
 
-// Validate paths before cleanup (O(1) security & metadata check, zero recursive rescan!)
+// Lightweight path validation and size estimate.
 BWStringBuffer bw_engine_validate_cleanup_paths_json(
     const BWEngine *engine,
     const char *paths_json
 );
+
+// Re-read one selection without a cached scan. Pair the original recovery
+// value with recommended_action, reasons and change_token. Optional reference_path is
+// supplied only on an explicit local copy check and reads regular-file bytes.
+// The result's copy_status is matched, different, blocked, or null when absent.
+BWStringBuffer bw_engine_recheck_cleanup_json(const BWEngine *engine, const char *candidate_json);
 
 // Notify the arena after items were moved to Trash so Treemap updates instantaneously without full rescan!
 bool bw_engine_prune_deleted_paths(BWEngine *engine, const char *paths_json);

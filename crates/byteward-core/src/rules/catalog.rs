@@ -44,6 +44,7 @@ pub const BUILTIN_CACHE_RULES: &[CacheRuleDef] = &[
             "pip",
             "uv",
             "Yarn",
+            "pnpm",
             "CocoaPods",
             "go-build",
             "ms-playwright",
@@ -61,7 +62,7 @@ pub const BUILTIN_CACHE_RULES: &[CacheRuleDef] = &[
         relative_path: "Library/Logs",
         safety_tier: "safe",
         match_kind: RuleMatchKind::ChildrenOfDir,
-        excluded_child_prefixes: &[],
+        excluded_child_prefixes: &["DiagnosticReports"],
     },
     CacheRuleDef {
         id: "macos.crash_reports",
@@ -352,3 +353,45 @@ pub const BUILTIN_CACHE_RULES: &[CacheRuleDef] = &[
         excluded_child_prefixes: &[],
     },
 ];
+
+/// Resolve the same catalogue for a treemap item, a standalone folder and a
+/// rule candidate. Do not treat a lookalike project path as a system cache.
+pub fn location_tier(path: &std::path::Path) -> Option<&'static str> {
+    let home = std::env::var_os("HOME")?;
+    let relative = path.strip_prefix(&home).ok()?;
+    let mut excluded = false;
+    for rule in BUILTIN_CACHE_RULES {
+        let Ok(tail) = relative.strip_prefix(rule.relative_path) else { continue };
+        match rule.match_kind {
+            RuleMatchKind::ExactDir => return Some(rule.safety_tier),
+            RuleMatchKind::ChildrenOfDir => {
+                let Some(child) = tail.iter().next().and_then(|part| part.to_str()) else {
+                    return Some("review");
+                };
+                if rule.excludes(child) {
+                    excluded = true;
+                    continue;
+                }
+                return Some(rule.safety_tier);
+            }
+            RuleMatchKind::ExtensionsInDir(_) => return Some("review"),
+        }
+    }
+    excluded.then_some("review")
+}
+
+/// Only a narrowly scoped package cache supplies a reason to expect archives.
+/// A generic application cache can also contain exported work.
+pub fn package_cache(path: &std::path::Path) -> bool {
+    let Some(home) = std::env::var_os("HOME") else { return false };
+    let Ok(relative) = path.strip_prefix(home) else { return false };
+    BUILTIN_CACHE_RULES.iter().any(|r| r.id.starts_with("pkg.") && relative.starts_with(r.relative_path))
+}
+
+impl CacheRuleDef {
+    pub fn excludes(&self, name: &str) -> bool {
+        self.excluded_child_prefixes.iter().any(|prefix| {
+            name.as_bytes().get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix.as_bytes()))
+        })
+    }
+}

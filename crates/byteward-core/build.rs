@@ -17,10 +17,12 @@ fn main() {
         "-Wextra",
         &format!("-mmacosx-version-min={}", deploy_target),
     ]);
+    // Clang otherwise compiles the C scanner for the build host, even
+    // when Cargo was explicitly asked to exercise the other implementation.
     if target_arch == "aarch64" {
-        cmd.arg("-mcpu=apple-m1");
+        cmd.args(["-arch", "arm64", "-mcpu=apple-m1"]);
     } else if target_arch == "x86_64" {
-        cmd.arg("-march=x86-64-v3");
+        cmd.args(["-arch", "x86_64", "-march=x86-64-v3"]);
     }
     let status = cmd
         .args(["-c", "src/macos_fastfs.c", "-o"])
@@ -43,7 +45,8 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=CoreFoundation");
     println!("cargo:rustc-link-lib=framework=CoreServices");
     println!("cargo:rustc-link-lib=framework=Accelerate");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-changed=src/macos_fastfs.c");
     println!("cargo:rerun-if-changed=include/byteward_core.h");
-    println!("cargo:rerun-if-changed=models/decision_model_v1.json");
+    println!("cargo:rerun-if-changed=models/decision_model_v2.json");
 }
