@@ -17,7 +17,7 @@
 
 ---
 
-**ByteWard** is a native macOS utility built with **Swift (AppKit / SwiftUI)**, **Rust**, and an **XNU/APFS fast filesystem C layer**, designed in accordance with Apple Human Interface Guidelines (HIG). It combines progressive disk space visualization, an embedded microsecond-latency offline decision model for cleanup recommendations, rule-based developer &amp; system cache reclamation, and zero-allocation menu bar hardware telemetry.
+**ByteWard** is a native macOS utility built with **Swift (AppKit / SwiftUI)**, **Rust**, and an **XNU/APFS fast filesystem C layer**, designed in accordance with Apple Human Interface Guidelines (HIG). It combines progressive disk space visualization, an embedded offline model for file classification, rule-based developer &amp; system cache reclamation, and zero-allocation menu bar hardware telemetry.
 
 > **Note:** The application UI currently ships in Simplified Chinese (`zh_CN`).
 
@@ -26,19 +26,21 @@
 ### 1. APFS-Aware Parallel Disk Scanner &amp; Squarified Treemap
 - **XNU Bulk Attribute Kernel Scanning**: Powered by `getattrlistbulk` with `FSOPT_PACK_INVAL_ATTRS` fixed-offset parsing and reusable 128 KB per-worker buffers, avoiding per-file `stat` syscall overhead.
 - **True Physical Disk Accounting**: Measures allocated physical blocks (`st_blocks * 512`) while handling APFS clone block sharing (`ATTR_CMNEXT_CLONEID`), purgeable extents (`EF_IS_PURGEABLE`), firmlink cycle prevention (`SF_FIRMLINK`), iCloud dataless stubs (`SF_DATALESS`), and SIMD/CRC32C hard-link &amp; clone deduplication.
-- **FSEvents Incremental Snapshots**: Persists zero-pointer binary arena snapshots (`BWCACHE2`) and replays macOS `FSEvents` journals on subsequent scans to refresh only dirty directories.
+- **Incremental snapshots** store local metadata and evidence in `BWCACH10`. A new scan checks the FSEvents journal, refreshes changed directories and recalculates recommendations. An incompatible snapshot or insufficient journal coverage triggers a full scan.
 - **Progressive Interactive Treemap**: Priority-scheduled workers (`QOS_CLASS_USER_INITIATED` for the focused subtree, `IOPOL_UTILITY` I/O throttling for background sweeps) stream live updates into a **Bruls–Huizing–van Wijk Squarified Treemap** with drill-down navigation, breadcrumb jumps, AI-score / file-type color modes, and zero-rescan in-place pruning after trashing items.
 
-### 2. Embedded Offline Tiny Decision Model (`ByteWard-TinyDM-v1`)
-- **Hybrid Architecture**: Combines a **Residual-MLP (`88 → 24 → 4`)** dispatched through Apple `Accelerate.framework` (`cblas_sgemm` / Apple Silicon AMX) with **48 Gradient-Boosted Decision Trees (GBDT)**.
-- **88-Dimensional Feature Vector**: Pairs 24 structural, staleness, manifest-context, and extension-entropy features with a 64-dim FNV-1a character 3-gram lexical hash vector.
-- **Tiny Footprint &amp; Microsecond Latency**: Model weights are ~28 KB compiled directly into the Rust static library — **100% offline, zero VRAM, zero network requests**, with **~1.4 µs** single-directory latency (&gt;650,000 directories/sec on a single core) and human-readable explanations.
+### 2. Offline classification and cleanup recommendations
+
+- **ByteWard-TinyDM-v2** combines a residual MLP (`96 → 24 → 4`) with 48 gradient-boosted trees. Its 40.1 KiB of weights ship in the Rust library. All inference runs on the Mac.
+- **File classification** uses 32 metadata features and 64 hashed filename features. It estimates whether a directory contains cache files, reproducible artifacts, archives or valuable data. Settings reports classification accuracy on synthetic samples and batch inference time.
+- **Cleanup recommendations** require additional evidence about location, recent use, project type and recovery cost. A score ranks eligible items. It cannot establish whether the user has another copy. [Evaluation and limitations](./docs/decision-model-v2.md)
 
 ### 3. Smart Cache Cleaner &amp; Reversible Trash Workflow
 - **30+ Built-in macOS &amp; Developer Rules**: Covers `~/Library/Caches`, application logs, crash reports, Safari / Chrome / Arc / Firefox caches, Xcode (`DerivedData`, `DeviceSupport`, `Archives`), package managers (Homebrew, Cargo, SwiftPM, npm, pnpm, Yarn, Bun, pip, uv, Go, Gradle, CocoaPods), AI model caches (Hugging Face), and stale project build artifacts (`target`, `node_modules`, `.venv`, `.next`).
-- **Active Workspace Awareness**: Automatically skips selecting project build artifacts modified within the last 7 days so active development builds stay warm.
-- **Zero-Duplicate-I/O Arena Reuse**: Resolves candidate directory sizes in `O(depth)` directly from the in-memory `ProgressiveArena` whenever already scanned.
-- **Deterministic Safety Guardrails &amp; Finder Trash**: Every candidate path is validated by deterministic Rust protection rules (blocking `/System`, `/Library`, `.git` repository roots, `.ssh`, `.gnupg`, `Keychains`, and user credentials) and moved strictly via macOS `FileManager.trashItem` — never permanent deletion, always restorable via Finder **Put Back**.
+- **The treemap and cleaner share one policy.** After seven days without observed activity, build outputs with a matching manifest and source files can enter bulk selection. Smart Cleaner selects eligible workspace builds of at least 2 MiB by default. The caches-only preset excludes them. Installed dependencies and virtual environments still require individual review. Locked files, protected credentials and incomplete scans prevent selection.
+- **Recovery evidence** keeps logs, patches, partial downloads, symbolic links, download markers and Finder tags out of bulk selection. Folders with sockets or named pipes cannot be selected. Lock files and installer records can suggest how to reinstall a dependency. They cannot rule out local edits.
+- **Compare a copy** in either view for supported folders. A local edit made before the scan can have the same metadata as a clean build. The confirmation shows how many builds have no copy check. To check one, choose an independent copy for a byte-by-byte comparison of ordinary files on this Mac. A mismatch shows one relative path and the type of difference. A match still requires manual selection. A failed comparison blocks the move. Clearing the result also removes the selection.
+- **Before a move** ByteWard checks the selected tree, project manifest, lock files and conventional source folders again and repeats any requested copy comparison. Cached results alone cannot qualify a folder for bulk selection. Launching the associated application can cancel a selection. ByteWard calls `FileManager.trashItem` only for confirmed items that pass revalidation.
 
 ### 4. Menu Bar Popover &amp; Eco Hardware Telemetry
 - **Full-Spectrum Native Sensors**: Tracks startup &amp; external volume capacity, NVMe read/write throughput, CPU (including Apple Silicon performance/efficiency core clusters via Mach `host_processor_info`), GPU (`IOKit` `IOAccelerator` utilization &amp; unified memory pools), Unified Memory &amp; Swap pressure, chip temperature &amp; fan RPM (dynamic `AppleSMC` FourCC key discovery), and physical network interface Rx/Tx rates.
@@ -55,7 +57,7 @@ byteward/
 ├── crates/
 │   └── byteward-core/          # Rust + C core static library (libbyteward_core.a)
 │       ├── include/            # C-ABI header (byteward_core.h) & Clang modulemap
-│       ├── models/             # Embedded TinyDecisionModel weights (decision_model_v1.json)
+│       ├── models/             # Embedded TinyDecisionModel weights (decision_model_v2.json)
 │       └── src/
 │           ├── ffi.rs          # #[repr(C)] FFI structs & sensor bitmasks
 │           ├── macos_fastfs.c  # XNU getattrlistbulk, APFS clone/purgeable & FSEvents C layer
@@ -72,7 +74,8 @@ byteward/
 └── scripts/
     ├── build_app.sh            # End-to-end release builder, Retina .icns generator & bundler
     ├── generate_icon.swift     # Programmatic macOS Retina AppIcon generator
-    └── train_decision_model.py # Reproducible trainer for decision_model_v1.json
+    ├── decision_eval/          # Local replay, controls and classifier comparisons
+    └── train_decision_model.py # Reproducible trainer for decision_model_v2.json
 ```
 
 ## Requirements
@@ -81,7 +84,7 @@ byteward/
 - **Xcode Command Line Tools** / Swift **5.10+** (`xcode-select --install`)
 - **Rust Toolchain** (`cargo`, `rustc` stable via [rustup](https://rustup.rs/))
 - *(Optional)* [XcodeGen](https://github.com/yonaskolb/XcodeGen) if you want to generate `ByteWard.xcodeproj`
-- *(Optional)* **Python 3** (standard library only) if you want to retrain `decision_model_v1.json`
+- *(Optional)* **Python 3.10+** (standard library only) if you want to retrain `decision_model_v2.json`
 
 ## Build &amp; Run
 
@@ -115,20 +118,24 @@ swift test
 xcodegen generate
 ```
 
+Run `bash scripts/test_decisions.sh` for the [cleanup validation suite](./docs/decision-validation.md). It uses a disposable home to exercise snapshot replay, builds, installation evidence, provenance and copy comparisons. The report lists four edited builds selected before a copy check. The suite checks the exact cases at all three entry points and requires all 23 edited copies to be detected. Add `--strict-twins` to require zero selection errors before comparison. The four edits currently fail that stricter test. Reports go to `dist/DecisionValidation/`. Add `--models` to compare classifiers or `--installers` to test offline reinstalls with npm, pnpm and uv.
+
 ### Retraining the Offline Decision Model
 
-The embedded weights in `crates/byteward-core/models/decision_model_v1.json` can be regenerated with zero external Python dependencies:
+The standard library suffices to train on the frozen examples and replay the native model. Python 3.12 was used for the published results. The [evaluation guide](./docs/decision-model-v2.md) covers optional classifiers and local projects.
 
 ```bash
 python3 scripts/train_decision_model.py
-cargo build --release
+cargo build --release --lib --example decision_audit
+python3 scripts/decision_eval/regression.py
+python3 scripts/decision_eval/compare.py --native-only --challenge
 ```
 
 ## Safety &amp; Privacy Principles
 
-1. **100% Local &amp; Offline**: ByteWard contains no telemetry uploaders, analytics SDKs, or network client code. File paths and system metrics never leave your Mac.
-2. **Trash-Only Reclamation**: ByteWard never invokes `unlink` / `rm -rf` on user files. Every cleanup action uses macOS `FileManager.trashItem` so items can be restored from Trash.
-3. **Hard-Coded System &amp; Credential Protection**: Even if a user manually selects a sensitive directory, the Rust validation layer deterministically blocks system hierarchies, `.git` metadata/roots, SSH/GPG keys, and Keychains before execution.
+1. **On-device processing** keeps paths and hardware metrics on your Mac. Local scan snapshots under `~/Library/Caches/com.byteward.macos/snapshots/` can contain names, paths, sizes and timestamps. Automatic classification uses metadata, including extended attribute names in candidate folders. Only an explicit copy check reads ordinary file contents from both trees. It does not verify permissions, extended attributes or the origin of a copy.
+2. **Trash-only cleanup** sends confirmed items to the macOS Trash. Review the results before emptying it.
+3. **Path protection** blocks system locations, Git metadata, recognized credential paths and symbolic links during validation.
 
 ## License
 
