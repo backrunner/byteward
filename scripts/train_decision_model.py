@@ -1,236 +1,228 @@
 #!/usr/bin/env python3
-"""
-Trains ByteWard's local TinyDecisionModel (v1):
-An ultra-fast hybrid Gradient Boosted Decision Tree (GBDT) + Character-3gram Residual MLP
-for classifying filesystem directories & large files into:
-  0: ephemeral_cache       (Safe to clean: app caches, temp files, old logs)
-  1: reproducible_artifact (Rebuildable: Cargo target/, node_modules/, DerivedData, .venv, .next)
-  2: stale_archive         (Review recommended: old .dmg/.pkg installers, stale downloads/archives, huge unused weights)
-  3: valuable_data         (Keep: source code repos, user documents, photos/media, configs, credentials)
+"""Build TinyDM-v2 using the standard library. Labels describe kind, not consent."""
 
-Outputs compact deterministic weights to crates/byteward-core/models/decision_model_v1.json.
-"""
-
+import argparse
 import json
 import math
-import os
 import random
 from pathlib import Path
 
-SEED = 20261224
-DENSE_DIM = 24
-HASH_DIM = 64
-INPUT_DIM = DENSE_DIM + HASH_DIM  # 88
-HIDDEN_DIM = 24
-NUM_CLASSES = 4
+REFERENCE = Path(__file__).resolve().parent / "decision_eval/reference.jsonl"
+SEED = 20261228
+DENSE_DIM, HASH_DIM, HIDDEN_DIM, NUM_CLASSES = 32, 64, 24, 4
+INPUT_DIM = DENSE_DIM + HASH_DIM
+CLASSES = ["ephemeral_cache", "reproducible_artifact", "stale_archive", "valuable_data"]
+OUTPUT = Path(__file__).resolve().parents[1] / "crates/byteward-core/models/decision_model_v2.json"
 
 
-def fnv1a_32(data: bytes) -> int:
+def hash_index(data: bytes) -> int:
     h = 2166136261
-    for b in data:
-        h ^= b
-        h = (h * 16777619) & 0xFFFFFFFF
-    return h
+    for byte in data:
+        h = ((h ^ byte) * 16777619) & 0xFFFFFFFF
+    return h % HASH_DIM
 
 
 def extract_hash_ngrams(name: str) -> list[float]:
+    # Match Rust's byte-oriented ASCII folding, token lengths and truncation.
     vec = [0.0] * HASH_DIM
-    lower = name.lower().strip()
-    if not lower:
-        return vec
-    padded = f"^{lower}$".encode("utf-8")
-    if len(padded) >= 3:
-        for i in range(len(padded) - 2):
-            gram = padded[i : i + 3]
-            idx = fnv1a_32(gram) % HASH_DIM
-            vec[idx] += 1.0
-    # Also hash separator-split tokens
-    cleaned = lower.replace("-", " ").replace("_", " ").replace(".", " ")
-    for tok in cleaned.split():
+    raw = name.strip().encode()[:124].lower()
+    padded = b"^" + raw + b"$"
+    for i in range(len(raw)):
+        vec[hash_index(padded[i : i + 3])] += 1.0
+    for tok in raw.replace(b"-", b" ").replace(b"_", b" ").replace(b".", b" ").split():
         if len(tok) >= 2:
-            idx = fnv1a_32(b"tok:" + tok.encode("utf-8")) % HASH_DIM
-            vec[idx] += 1.25
-    norm = math.sqrt(sum(v * v for v in vec))
-    if norm > 1e-8:
-        vec = [v / norm for v in vec]
-    return vec
+            vec[hash_index(b"tok:" + tok)] += 1.25
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [v / norm for v in vec]
 
 
-def generate_dataset(rng: random.Random, n_samples: int = 4800):
-    cache_names = [
-        "Caches", "cache", ".cache", "ShaderCache", "GPUCache", "Code Cache",
-        "org.swift.swiftpm", "Homebrew", "pip", "uv", "_cacache", "com.apple.Safari",
-        "GoogleSoftwareUpdate", "Logs", "DiagnosticReports", "CrashReporter",
-        "tmp", "temp", ".tmp", "webpack-cache", ".parcel-cache", ".eslintcache",
-        "QuickLook", "thumbnails", "BrowserMetrics", "DawnCache", "GrShaderCache",
-        "yarn-cache", "go-build", "com.spotify.client", "ArcCache", "SentryCrash",
+# Relative byte weights in scanner bucket order, including "other". Each
+# generated file contributes to exactly one bucket, and one nested age range.
+PROFILES = {
+    "cache": (1, 10, 1, 0, 0, 1, 0, 6),
+    "log": (0, 20, 0, 0, 0, 0, 0, 1),
+    "opaque": (0, 0, 0, 0, 0, 0, 0, 1),
+    "compiler": (16, 1, 0, 1, 0, 0, 0, 3),
+    "dependencies": (1, 0, 0, 14, 3, 1, 0, 1),
+    "source": (0, 0, 0, 15, 2, 1, 0, 1),
+    "document": (0, 0, 0, 1, 12, 1, 0, 1),
+    "media": (0, 0, 0, 0, 1, 14, 0, 1),
+    "archive": (0, 0, 10, 0, 0, 0, 0, 1),
+    "database": (0, 1, 0, 0, 0, 0, 14, 1),
+}
+BUILD_NAMES = (
+    "target",
+    ".build",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+)
+DEP_NAMES = (
+    "node_modules",
+    ".venv",
+    "venv",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".svelte-kit",
+    ".parcel-cache",
+)
+AMBIGUOUS = ("dist", "build", "out")
+
+
+def sample(rng, category, validation):
+    x = [0.0] * DENSE_DIM
+    pick = rng.choice
+
+    def flag(probability):
+        return float(rng.random() < probability)
+
+    is_dir = True
+    if category == 0:
+        name = pick(
+            ("com.demo.web", "IndexCache", "ShellLogs", "pip", "uv", "诊断")
+            if validation
+            else (
+                "ShaderCache",
+                "GPUCache",
+                "Homebrew",
+                "go-build",
+                "_cacache",
+                "Code Cache",
+                "tmp",
+                "Logs",
+                "DiagnosticReports",
+                "临时文件",
+            )
+        )
+        profile = pick(("cache", "log", "opaque", "opaque", "compiler", "archive"))
+        x[17] = float(profile == "log" and rng.random() < 0.9)
+        x[16] = float(not x[17] and rng.random() < 0.88)
+        is_dir = rng.random() < 0.9
+        if not is_dir:
+            name += ".log" if x[17] else ".tmp"
+            profile = "log"
+    elif category == 1:
+        name = pick(BUILD_NAMES + DEP_NAMES)
+        profile = (
+            pick(("compiler", "compiler", "opaque"))
+            if name in BUILD_NAMES
+            else pick(("dependencies", "source", "dependencies", "compiler", "opaque"))
+        )
+        x[20] = x[28] = 1.0
+        x[29] = flag(0.72)
+        x[19] = flag(0.1)
+    elif category == 2:
+        name = pick(
+            ("未归档", "TestKit", "PhotosBackup", "Containers")
+            if validation
+            else ("Installers", "old_assets", "Archive", "Checkpoints", "镜像")
+        )
+        profile = pick(("archive", "archive", "archive", "database"))
+        is_dir = rng.random() < 0.48
+        if profile == "database":
+            x[27] = 1.0
+        if not is_dir:
+            name += ".gguf" if x[27] else pick((".zip", ".dmg", ".tar", ".pkg"))
+        x[18] = flag(0.64)
+        x[16] = float(not x[18] and rng.random() < 0.2)
+    else:
+        name = pick(
+            ("Research", "图集", "Geometry", "DevTools", "records", "Uploads")
+            if validation
+            else (
+                "Notes",
+                "Studio",
+                "Backups",
+                "Family_Album",
+                "源代码",
+                "src",
+                "Papers",
+                "Layouts",
+            )
+        )
+        case = rng.randrange(9)
+        profile = pick(("media", "document", "source", "opaque"))
+        x[19] = flag(0.42)
+        if case == 0:
+            profile = "database"
+            x[26] = 1.0
+        elif case in (1, 2):
+            x[23 + case] = 1.0  # backup or ambiguous OBJ
+            profile = pick(("opaque", "cache", "media"))
+        elif case in (3, 4):
+            name = pick(AMBIGUOUS + BUILD_NAMES + DEP_NAMES)
+            x[20] = flag(0.84)
+            if case == 4:
+                x[22] = 1.0
+                x[21] = flag(0.6)
+                x[28] = float(x[20] and name not in AMBIGUOUS)
+                x[29] = x[28] * flag(0.75)
+        elif case == 5:
+            x[21] = 1.0
+            x[22] = flag(0.75)
+            profile = pick(("source", "compiler", "dependencies"))
+        elif case == 6:
+            profile = pick(("log", "compiler", "dependencies"))
+        elif case == 7:
+            is_dir = False
+            name += ".txt"
+            profile = "document"
+        if (x[24] or x[25] or x[26] or x[22] or profile in ("document", "media")) and rng.random() < 0.30:
+            x[16 + rng.randrange(2)] = 1.0
+            x[19] = 0.0
+    x[15] = float(name.startswith("."))
+    x[23] = float(
+        is_dir
+        and name.lower()
+        in BUILD_NAMES + DEP_NAMES + ("dist", "build", "logs", "tmp", "temp", "cache", ".cache")
+    )
+    x[30] = float(is_dir and name in AMBIGUOUS)
+    x[31] = float(is_dir)
+
+    # Model a collection of files, then replicate each file equally. This keeps
+    # file density, largest file, bucket shares, entropy and cutoffs consistent.
+    n = pick((1, 2, 4, 8, 16, 32, 64)) if is_dir else 1
+    repeats = 1 if not is_dir or category == 2 else pick((1, 1, 2, 8, 32, 128, 512))
+    days = pick((rng.uniform(0, 7), rng.uniform(7, 90), rng.uniform(90, 640)))
+    base = 2 ** rng.uniform(0, 12 if category == 2 else 8)
+    weights = PROFILES[profile]
+    kinds = rng.choices(range(8), weights, k=n)
+    if x[26] or x[27]:
+        kinds[0] = 6
+    if x[24] or x[25]:
+        kinds[0] = 7
+    sizes = [max(1, int(base * rng.lognormvariate(0, 1.1))) for _ in kinds]
+    buckets = [0] * 8
+    old90 = old180 = 0
+    for i, (kind, size) in enumerate(zip(kinds, sizes)):
+        buckets[kind] += size
+        age = days + (0 if i == 0 else rng.expovariate(1 / 75))
+        old90 += size if age > 90 else 0
+        old180 += size if age > 180 else 0
+    total = sum(sizes)
+    files = n * repeats
+    mb = total * repeats / 256
+    x[:6] = [
+        min(math.log1p(mb) / 10, 1.5),
+        min(math.log1p(files) / 12, 1.5),
+        min(math.log1p(files / max(mb, 0.1)) / 8, 1.5),
+        days / 365,
+        old90 / total,
+        old180 / total,
     ]
-    artifact_names = [
-        "target", "node_modules", "DerivedData", ".next", ".nuxt", ".turbo",
-        ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-        "Pods", ".gradle", "build", "dist", "cmake-build-release", "cmake-build-debug",
-        ".svelte-kit", ".angular", "out", "zig-cache", ".zig-cache", "bazel-bin",
-        "bazel-out", "obj", "IntermediateBuildFiles.noindex",
-    ]
-    archive_names = [
-        "Chrome_Installer.dmg", "Docker.dmg", "Xcode_16_beta.xip", "VisualStudioCode.zip",
-        "old_backup_2024.tar.gz", "dataset_dump.zip", "macos_installer.pkg",
-        "iPhone16_Restore.ipsw", "ubuntu-24.04-arm64.iso", "archive_logs_2023.7z",
-        "llama-2-7b-q4_0.gguf", "sdxl_old_checkpoint.safetensors", "Downloads_Archive",
-        "ZoomInstallerIT.pkg", "Flutter_macos_arm64.zip",
-    ]
-    valuable_names = [
-        "byteward", "src", "Documents", "Desktop", "Pictures", "Movies", "Music",
-        "Photos Library.photoslibrary", "Projects", "workspace", "notes", "contracts",
-        "Family_2026", "Design_Assets", "ios-app", "backend-api", "research-paper",
-        "Keychains", ".ssh", ".gnupg", "Application Support", "Preferences",
-        "main.rs", "ContentView.swift", "thesis_final.pdf", "vacation.mov",
-        "database_prod.sqlite", "obsidian-vault", "dotfiles", "configs",
-    ]
+    fractions = [b / total for b in buckets]
+    x[6:13] = fractions[:7]
+    x[13] = max(sizes) / (repeats * total)
+    x[14] = -sum(p * math.log(p) for p in fractions if p) / math.log(8)
+    return x + extract_hash_ngrams(name)
 
-    xs, ys = [], []
 
-    for i in range(n_samples):
-        cls = i % NUM_CLASSES
-        d = [0.0] * DENSE_DIM
-
-        if cls == 0:  # ephemeral_cache
-            name = rng.choice(cache_names)
-            if rng.random() < 0.25:
-                name = f"{name}_{rng.randint(1, 99)}"
-            size_mb = math.exp(rng.uniform(0.5, 8.5))
-            files = int(size_mb * rng.uniform(2.0, 120.0)) + 1
-            days = rng.uniform(1.0, 320.0)
-            d[0] = min(math.log(size_mb + 1.0) / 10.0, 1.5)
-            d[1] = min(math.log(files + 1.0) / 12.0, 1.5)
-            d[2] = min(math.log1p(files / max(size_mb, 0.1)) / 8.0, 1.5)
-            d[3] = min(days / 365.0, 2.0)
-            d[4] = rng.uniform(0.1, 0.95) if days > 60 else rng.uniform(0.0, 0.35)
-            d[5] = d[4] * rng.uniform(0.2, 0.9)
-            d[6] = rng.uniform(0.0, 0.25)
-            d[7] = rng.uniform(0.35, 0.98)
-            d[8] = rng.uniform(0.0, 0.15)
-            d[9] = rng.uniform(0.0, 0.04)
-            d[10] = rng.uniform(0.0, 0.03)
-            d[11] = rng.uniform(0.0, 0.08)
-            d[12] = rng.uniform(0.0, 0.12)
-            d[13] = rng.uniform(0.02, 0.65)
-            d[14] = rng.uniform(0.1, 0.55)
-            d[15] = 1.0 if name.startswith(".") else 0.0
-            in_lib_cache = 1.0 if rng.random() < 0.72 else 0.0
-            in_logs = 1.0 if (not in_lib_cache and rng.random() < 0.55) else 0.0
-            d[16] = in_lib_cache
-            d[17] = in_logs
-            d[18] = 1.0 if (not in_lib_cache and not in_logs and rng.random() < 0.3) else 0.0
-            d[19] = 0.0
-            d[20] = 1.0 if rng.random() < 0.12 else 0.0
-            d[21] = 0.0
-            d[22] = 0.0
-            d[23] = 1.0 if name.lower() in {"caches", "cache", ".cache", "logs", "tmp", "temp", ".parcel-cache"} else 0.0
-
-        elif cls == 1:  # reproducible_artifact
-            name = rng.choice(artifact_names)
-            size_mb = math.exp(rng.uniform(2.5, 9.2))
-            files = int(size_mb * rng.uniform(8.0, 220.0)) + 10
-            days = rng.uniform(0.5, 400.0)
-            d[0] = min(math.log(size_mb + 1.0) / 10.0, 1.5)
-            d[1] = min(math.log(files + 1.0) / 12.0, 1.5)
-            d[2] = min(math.log1p(files / max(size_mb, 0.1)) / 8.0, 1.5)
-            d[3] = min(days / 365.0, 2.0)
-            d[4] = rng.uniform(0.25, 1.0) if days > 75 else rng.uniform(0.0, 0.3)
-            d[5] = d[4] * rng.uniform(0.3, 0.95)
-            is_js_or_py = name in {"node_modules", ".venv", "venv", ".next", ".nuxt", "Pods"}
-            d[6] = rng.uniform(0.15, 0.55) if is_js_or_py else rng.uniform(0.55, 0.96)
-            d[7] = rng.uniform(0.02, 0.25)
-            d[8] = rng.uniform(0.0, 0.1)
-            # node_modules / .venv contain .js / .py files inside them! Teach the model that
-            # parent_has_manifest + artifact dirname + NO own .git repo means reproducible artifact!
-            d[9] = rng.uniform(0.35, 0.78) if is_js_or_py else rng.uniform(0.0, 0.18)
-            d[10] = rng.uniform(0.0, 0.08)
-            d[11] = rng.uniform(0.0, 0.04)
-            d[12] = rng.uniform(0.0, 0.06)
-            d[13] = rng.uniform(0.01, 0.35)
-            d[14] = rng.uniform(0.25, 0.75)
-            d[15] = 1.0 if name.startswith(".") else 0.0
-            d[16] = 1.0 if name == "DerivedData" and rng.random() < 0.3 else 0.0
-            d[17] = 0.0
-            d[18] = 0.0
-            d[19] = 0.0
-            d[20] = 1.0 if rng.random() < 0.88 else 0.0
-            d[21] = 0.0  # Artifact subdirs rarely hold the top-level project manifest
-            d[22] = 0.0  # Artifact subdirs do not own .git
-            d[23] = 1.0 if rng.random() < 0.92 else 0.0
-
-        elif cls == 2:  # stale_archive
-            name = rng.choice(archive_names)
-            size_mb = math.exp(rng.uniform(3.5, 9.5))
-            files = rng.randint(1, 25)
-            days = rng.uniform(45.0, 600.0)
-            d[0] = min(math.log(size_mb + 1.0) / 10.0, 1.5)
-            d[1] = min(math.log(files + 1.0) / 12.0, 1.5)
-            d[2] = min(math.log1p(files / max(size_mb, 0.1)) / 8.0, 1.5)
-            d[3] = min(days / 365.0, 2.0)
-            d[4] = rng.uniform(0.6, 1.0) if days > 90 else rng.uniform(0.1, 0.5)
-            d[5] = rng.uniform(0.5, 1.0) if days > 180 else rng.uniform(0.0, 0.3)
-            is_weights = name.endswith(".gguf") or name.endswith(".safetensors")
-            d[6] = 0.0
-            d[7] = rng.uniform(0.0, 0.15)
-            d[8] = 0.05 if is_weights else rng.uniform(0.70, 1.0)
-            d[9] = 0.0
-            d[10] = rng.uniform(0.0, 0.05)
-            d[11] = rng.uniform(0.0, 0.05)
-            d[12] = rng.uniform(0.75, 1.0) if is_weights else 0.0
-            d[13] = rng.uniform(0.55, 1.0)
-            d[14] = rng.uniform(0.0, 0.25)
-            d[15] = 0.0
-            d[16] = 0.0
-            d[17] = 0.0
-            d[18] = 1.0 if rng.random() < 0.78 else 0.0
-            d[19] = 0.0
-            d[20] = 0.0
-            d[21] = 0.0
-            d[22] = 0.0
-            d[23] = 0.0
-
-        else:  # valuable_data
-            name = rng.choice(valuable_names)
-            size_mb = math.exp(rng.uniform(0.2, 8.8))
-            files = rng.randint(1, 15000)
-            days = rng.uniform(0.0, 350.0)
-            d[0] = min(math.log(size_mb + 1.0) / 10.0, 1.5)
-            d[1] = min(math.log(files + 1.0) / 12.0, 1.5)
-            d[2] = min(math.log1p(files / max(size_mb, 0.1)) / 8.0, 1.5)
-            d[3] = min(days / 365.0, 2.0)
-            d[4] = rng.uniform(0.0, 0.7) if days > 90 else 0.0
-            d[5] = d[4] * rng.uniform(0.0, 0.7)
-            sub_kind = i % 3
-            if sub_kind == 0:  # Active code repo
-                d[9] = rng.uniform(0.35, 0.95)
-                d[10] = rng.uniform(0.02, 0.25)
-                d[21] = 1.0 if rng.random() < 0.75 else 0.0
-                d[22] = 1.0 if rng.random() < 0.80 else 0.0
-            elif sub_kind == 1:  # User documents / media
-                d[10] = rng.uniform(0.25, 0.95) if rng.random() < 0.5 else 0.05
-                d[11] = rng.uniform(0.35, 0.98) if d[10] < 0.2 else 0.05
-                d[19] = 1.0 if rng.random() < 0.80 else 0.0
-            else:  # App data / DB / config
-                d[12] = rng.uniform(0.2, 0.85)
-                d[9] = rng.uniform(0.05, 0.35)
-                d[19] = 1.0 if rng.random() < 0.4 else 0.0
-            d[13] = rng.uniform(0.05, 0.9)
-            d[14] = rng.uniform(0.15, 0.75)
-            d[15] = 1.0 if name.startswith(".") else 0.0
-            d[16] = 0.0
-            d[17] = 0.0
-            d[18] = 0.0
-            d[20] = 0.0
-            d[23] = 0.0
-
-        hvec = extract_hash_ngrams(name)
-        xs.append(d + hvec)
-        ys.append(cls)
-
-    return xs, ys
+def generate_dataset(seed=SEED, n_samples=4800, validation=False):
+    rng = random.Random(seed)
+    ys = [i % NUM_CLASSES for i in range(n_samples)]
+    return [sample(rng, y, validation) for y in ys], ys
 
 
 def softmax(logits: list[float]) -> list[float]:
@@ -271,7 +263,7 @@ def train_residual_mlp(xs, ys, rng: random.Random, epochs: int = 45, lr: float =
                 for k in range(INPUT_DIM):
                     if x[k] != 0.0:
                         s += row[k] * x[k]
-                h[j] = s if s > 0.0 else 0.0
+                h[j] = max(0.0, s)
 
             logits = [0.0] * NUM_CLASSES
             for c in range(NUM_CLASSES):
@@ -324,7 +316,7 @@ def mlp_predict_logits(x, w_lin, b_lin, w1, b1, w2):
         for k in range(INPUT_DIM):
             if x[k] != 0.0:
                 s += row[k] * x[k]
-        h[j] = s if s > 0.0 else 0.0
+        h[j] = max(0.0, s)
 
     logits = [0.0] * NUM_CLASSES
     for c in range(NUM_CLASSES):
@@ -353,17 +345,16 @@ def fit_regression_tree(xs, residuals, sample_indices, depth: int, max_depth: in
     best_gain = 0.0
     best_feat = -1
     best_thresh = 0.0
-    best_left = None
-    best_right = None
 
-    # Search candidate thresholds over the 24 dense structural features
+    # Search candidate thresholds over the dense structural features
     for f in range(DENSE_DIM):
-        vals = sorted(set(round(xs[i][f], 3) for i in sample_indices))
+        vals = sorted({round(xs[i][f], 3) for i in sample_indices})
         if len(vals) <= 1:
             continue
         step = max(1, len(vals) // 10)
-        candidates = [vals[k] for k in range(step, len(vals), step)]
+        candidates = [(vals[k - 1] + vals[k]) / 2 for k in range(step, len(vals), step)]
         for thr in candidates:
+            thr = round(thr, 5)
             l_sum = 0.0
             l_cnt = 0
             for i in sample_indices:
@@ -423,75 +414,96 @@ def train_gbdt_on_mlp_residuals(xs, ys, base_logits_list, n_rounds: int = 12, lr
     return trees_by_class, lr
 
 
-def main():
-    rng = random.Random(SEED)
-    xs, ys = generate_dataset(rng, n_samples=4800)
+def predict(weights, x):
+    z = mlp_predict_logits(x, *(weights[k] for k in ("w_lin", "b_lin", "w1", "b1", "w2")))
+    for c, trees in enumerate(weights["gbdt_trees"]):
+        z[c] += weights["gbdt_learning_rate"] * sum(eval_tree(t, x) for t in trees)
+    return softmax(z)
 
-    split = int(len(xs) * 0.8)
-    train_x, train_y = xs[:split], ys[:split]
-    val_x, val_y = xs[split:], ys[split:]
 
-    w_lin, b_lin, w1, b1, w2 = train_residual_mlp(train_x, train_y, rng, epochs=45, lr=0.045)
-    train_base = [mlp_predict_logits(x, w_lin, b_lin, w1, b1, w2) for x in train_x]
-    trees_by_class, gbdt_lr = train_gbdt_on_mlp_residuals(
-        train_x, train_y, train_base, n_rounds=12, lr=0.25
-    )
+def read_reference(path=REFERENCE, *, partitions=("train", "calibration", "test")):
+    """Read frozen samples and prohibit any project from crossing partitions."""
+    rows, groups = [], {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        row = json.loads(line)
+        key = row["group"]
+        split = row["split"]
+        if split not in partitions or groups.setdefault(key, split) != split:
+            raise ValueError(f"invalid partition for project {key}")
+        if len(row["x"]) != INPUT_DIM or not all(math.isfinite(v) for v in row["x"]):
+            raise ValueError(f"invalid features for project {key}")
+        if row["kind"] not in range(NUM_CLASSES) or row["intent"] not in (
+            "eligible",
+            "active",
+            "review",
+            "keep",
+        ):
+            raise ValueError(f"invalid label for project {key}")
+        rows.append(row)
+    if set(groups.values()) != set(partitions):
+        raise ValueError(f"missing project partition in {path.name}")
+    return rows
 
-    # Evaluate on held-out validation set
-    correct = 0
-    false_safe_on_valuable = 0
-    valuable_total = 0
 
-    for x, y in zip(val_x, val_y):
-        logits = mlp_predict_logits(x, w_lin, b_lin, w1, b1, w2)
-        for c in range(NUM_CLASSES):
-            for t in trees_by_class[c]:
-                logits[c] += gbdt_lr * eval_tree(t, x)
-        probs = softmax(logits)
-        pred = max(range(NUM_CLASSES), key=lambda c: probs[c])
-        if pred == y:
-            correct += 1
-        if y == 3:
-            valuable_total += 1
-            if pred == 0:
-                false_safe_on_valuable += 1
+def training_data(rows):
+    xs, ys = generate_dataset()
+    for r in rows:
+        if r["split"] == "train":
+            xs.append(r["x"].copy())
+            ys.append(r["kind"])
+    # Whole-name dropout keeps the model from learning a lookup table for
+    # package and app names. Held-out inputs always retain the full name hash.
+    rng = random.Random(SEED + 2)
+    for x in xs:
+        if rng.random() < 0.70:
+            x[DENSE_DIM:] = [0.0] * HASH_DIM
+    return xs, ys
 
-    acc = correct / len(val_x)
-    print(f"[TinyDecisionModel-v1] Held-out validation accuracy: {acc * 100:.2f}% ({correct}/{len(val_x)})")
-    print(f"[TinyDecisionModel-v1] False safe-clean on valuable data: {false_safe_on_valuable}/{valuable_total}")
 
-    model_payload = {
-        "model_id": "ByteWard-TinyDM-v1",
-        "architecture": "Hybrid Residual-MLP (88->24->4) + 48 Gradient Boosted Decision Trees",
+def train():
+    rows = read_reference()
+    xs, ys = training_data(rows)
+    params = train_residual_mlp(xs, ys, random.Random(SEED), epochs=26, lr=0.035)
+    base = [mlp_predict_logits(x, *params) for x in xs]
+    trees, lr = train_gbdt_on_mlp_residuals(xs, ys, base)
+    weights = {
+        "model_id": "ByteWard-TinyDM-v2",
+        "training_samples": len(xs),
+        "reference_train_projects": len({r["group"] for r in rows if r["split"] == "train"}),
+        "architecture": "Residual MLP 96→24→4 + 48 GBDT",
         "dense_dim": DENSE_DIM,
         "hash_dim": HASH_DIM,
         "hidden_dim": HIDDEN_DIM,
         "num_classes": NUM_CLASSES,
-        "validation_accuracy": round(acc, 5),
-        "gbdt_learning_rate": gbdt_lr,
-        "class_names": [
-            "ephemeral_cache",
-            "reproducible_artifact",
-            "stale_archive",
-            "valuable_data",
-        ],
-        "w_lin": [[round(v, 5) for v in row] for row in w_lin],
-        "b_lin": [round(v, 5) for v in b_lin],
-        "w1": [[round(v, 5) for v in row] for row in w1],
-        "b1": [round(v, 5) for v in b1],
-        "w2": [[round(v, 5) for v in row] for row in w2],
-        "gbdt_trees": trees_by_class,
+        "gbdt_learning_rate": lr,
+        "class_names": CLASSES,
+        "gbdt_trees": trees,
     }
+    for name, values in zip(("w_lin", "b_lin", "w1", "b1", "w2"), params):
+        weights[name] = [
+            [round(v, 5) for v in row] if isinstance(row, list) else round(row, 5) for row in values
+        ]
 
-    out_dir = Path(__file__).resolve().parent.parent / "crates" / "byteward-core" / "models"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "decision_model_v1.json"
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(model_payload, f, separators=(",", ":"))
-
-    size_kb = os.path.getsize(out_path) / 1024.0
-    print(f"[TinyDecisionModel-v1] Exported compact weights -> {out_path} ({size_kb:.1f} KB)")
+    # Measure the actual rounded artifact. This is a synthetic classification
+    # sanity check, not a measure of whether a directory is safe to remove.
+    vx, vy = generate_dataset(SEED + 1, 1200, validation=True)
+    confusion = [[0] * NUM_CLASSES for _ in CLASSES]
+    for x, y in zip(vx, vy):
+        probs = predict(weights, x)
+        confusion[y][probs.index(max(probs))] += 1
+    weights["validation_accuracy"] = round(sum(r[i] for i, r in enumerate(confusion)) / len(vy), 5)
+    weights["validation_source"] = "synthetic"
+    weights["validation_samples"] = len(vy)
+    print("Synthetic classification accuracy", weights["validation_accuracy"])
+    print("Rows = truth, columns = prediction", confusion)
+    return weights
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=OUTPUT)
+    args = parser.parse_args()
+    payload = train()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    print("Wrote", args.output, args.output.stat().st_size, "bytes")
