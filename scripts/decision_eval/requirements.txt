@@ -1,0 +1,5 @@
+# Optional shadow comparisons only. Native replay uses the Python standard library.
+numpy==2.5.5
+scikit-learn==1.10.0
+catboost==1.2.10
+lightgbm==4.7.0

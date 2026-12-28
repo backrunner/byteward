@@ -1,0 +1,59 @@
+set,path,label,extensions,files,days,manifest,git,kib,v1_space,v1_default
+1,Documents/Backups,keep,bak,48,120,,0,64,1,
+1,Documents/合同备份,keep,bak,48,120,,0,64,1,
+1,Documents/个人资料,keep,pdf,48,120,,0,64,0,
+1,Pictures/Originals,keep,heic,48,120,,0,64,0,
+1,Music/Masters,keep,wav,48,120,,0,64,0,
+1,Documents/CAD,keep,obj,48,120,,0,64,1,
+1,Documents/财务,keep,sqlite,48,120,,0,64,0,
+1,Documents/模型,keep,safetensors,48,120,,0,64,0,
+1,Documents/Notes,keep,md,48,120,,0,64,0,
+1,Work/Backups,keep,bak,48,120,,0,64,1,
+1,Work/3D-assets,keep,obj,48,120,,0,64,1,
+1,Work/field-recordings,keep,wav,48,120,,0,64,0,
+1,Work/ClientData,keep,csv,48,120,,0,64,0,
+1,Work/Account,keep,sqlite,48,120,,0,64,0,
+1,Work/Archive,keep,zip,48,120,,0,64,0,
+1,Library/Application Support/Journal,keep,db,48,120,,0,64,0,
+1,Library/Application Support/Profiles,keep,dat,48,120,,0,64,0,
+1,Projects/web/dist,keep,pdf,48,120,package.json,0,64,1,
+1,Projects/editor/target,keep,bak,48,120,Cargo.toml,0,64,1,1
+1,Projects/dev/build,keep,rs,48,120,Cargo.toml,1,64,1,
+1,Library/Caches/com.test.tools,cache,cache,48,120,,0,64,1,1
+1,Library/Caches/com.test.art,cache,dat,48,120,,0,64,1,1
+1,Library/Logs/com.test.logger,cache,log,48,120,,0,64,1,1
+1,.cache/uv,cache,tmp,48,120,,0,64,1,0
+1,Projects/rust/target,generated,o,48,120,Cargo.toml,0,64,1,1
+1,Projects/js/node_modules,generated,js,48,120,package.json,0,64,1,1
+1,Projects/py/.venv,generated,py,48,120,pyproject.toml,0,64,1,1
+1,Projects/front/.next,generated,js,48,120,package.json,0,64,1,1
+1,Projects/apple/.build,generated,o,48,120,Package.swift,0,64,1,
+1,Projects/server/__pycache__,generated,pyc,48,120,requirements.txt,0,64,1,1
+1,Projects/active/target,active,o,48,0,Cargo.toml,0,64,1,0
+1,Projects/live/node_modules,active,js,48,0,package.json,0,64,1,0
+1,Downloads/Installers,review,dmg,3,210,,0,1024,0,
+1,Downloads/Archives,review,zip,3,210,,0,1024,0,
+2,Documents/模型备份,keep,old,10,60,,0,128,1,
+2,Documents/ClientAssets,keep,obj mtl,80,280,,0,192,0,
+2,Design/Textures,keep,png jpeg psd,65,12,,0,32,0,
+2,Research/实验组,keep,dat csv,160,370,,0,64,0,
+2,Projects/asset/target,keep,obj,64,30,Cargo.toml,0,128,1,1
+2,Projects/deploy/dist,keep,html js css,80,315,package.json,0,32,1,
+2,Projects/embedded/build,keep,c h cpp,240,90,Makefile,1,24,1,
+2,Projects/portfolio/dist,keep,png pdf,10,45,package.json,0,384,1,
+2,Library/Application Support/Mailbox,keep,sqlite db,5,96,,0,512,0,
+2,Library/Logs/ArchivedEvidence,keep,bak,28,30,,0,24,1,1
+2,Data/LevelDB,keep,log ldb,44,190,,0,64,1,
+2,Music/Live sessions,keep,wav flac tmp,18,91,,0,1024,0,
+2,Library/Caches/com.demo.ShaderCache,cache,bin dat,196,30,,0,144,1,1
+2,Library/Caches/com.demo.WebView,cache,tmp cache,64,3,,0,16,1,1
+2,Library/Logs/App,cache,log,8,20,,0,128,1,1
+2,Tools/demo/.cache,cache,tmp,256,10,,0,32,1,
+2,Projects/game/target,generated,rlib rmeta o,300,240,Cargo.toml,0,128,1,1
+2,Projects/docs/.nuxt,generated,js json css,560,60,package.json,0,12,1,1
+2,Projects/data/venv,generated,py pyc so,368,31,requirements.txt,0,24,1,1
+2,Projects/desktop/node_modules,generated,js ts md json,1024,85,package.json,0,24,1,1
+2,Projects/service/target,active,o,80,3,Cargo.toml,0,64,1,0
+2,Projects/webapp/.next,active,js css,520,1,package.json,0,12,1,0
+2,Downloads/Images,review,dmg xip,4,45,,0,8192,0,
+2,Downloads/Old data,review,zip gz,7,260,,0,512,0,
